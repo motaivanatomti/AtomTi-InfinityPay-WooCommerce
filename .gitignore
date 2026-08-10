@@ -7,14 +7,6 @@ wc-logs/
 wp-content/upgrade/
 wp-content/cache/
 
-# ---- Editor / IDE ----
-.vscode/
-.idea/
-*.swp
-*.swo
-*.iml
-.editorconfig.local
-
 # ---- OS ----
 .DS_Store
 Thumbs.db
@@ -39,7 +31,3 @@ config.local.php
 coverage/
 .phpunit.result.cache
 tests/tmp/
-
-# ---- Cursor / AI ----
-.cursor/
-.cursorrules.local
