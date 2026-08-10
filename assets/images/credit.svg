@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40" width="60" height="40" aria-label="Cartão de Crédito">
+  <defs>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1F1246"/>
+      <stop offset="100%" stop-color="#5B2FE0"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="58" height="38" rx="5" fill="url(#cardGrad)" stroke="#0d0725" stroke-width="1"/>
+  <rect x="1" y="8" width="58" height="6" fill="#0d0725"/>
+  <rect x="6" y="24" width="10" height="7" rx="1.5" fill="#F5C400"/>
+  <rect x="22" y="30" width="8" height="2" fill="#ffffff" opacity=".85"/>
+  <rect x="32" y="30" width="8" height="2" fill="#ffffff" opacity=".65"/>
+  <rect x="42" y="30" width="8" height="2" fill="#ffffff" opacity=".45"/>
+  <text x="52" y="20" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="6" fill="#ffffff" opacity=".9" font-weight="700">InfinitePay</text>
+</svg>

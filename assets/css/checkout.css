@@ -1,0 +1,19 @@
+/* InfinitePay — WooCommerce checkout */
+
+.wc_payment_method.payment_method_infinitepay_pix img,
+.wc_payment_method.payment_method_infinitepay_credit img {
+	max-height: 28px;
+	margin-left: 8px;
+	vertical-align: middle;
+}
+
+.wc-block-components-payment-method-icons img {
+	max-height: 24px;
+}
+
+.wc-infinitepay-pix-content,
+.wc-infinitepay-credit-content {
+	color: #555;
+	line-height: 1.5;
+	font-size: 0.95em;
+}
