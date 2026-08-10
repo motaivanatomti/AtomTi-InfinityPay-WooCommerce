@@ -1,33 +1,11 @@
-# ---- WordPress / WooCommerce runtime artifacts ----
+# Logs
 *.log
 error_log
 debug.log
-wp-content/uploads/wc-logs/
-wc-logs/
-wp-content/upgrade/
-wp-content/cache/
 
-# ---- OS ----
+# OS
 .DS_Store
 Thumbs.db
-desktop.ini
-ehthumbs.db
-$RECYCLE.BIN/
 
-# ---- Dependency / build folders (caso o plugin evolua para ter build) ----
-node_modules/
-vendor/
-dist/
-build/
+# Builds de release
 *.zip
-
-# ---- Envs e configs sensíveis ----
-.env
-.env.*
-!.env.example
-config.local.php
-
-# ---- Testes / relatórios ----
-coverage/
-.phpunit.result.cache
-tests/tmp/
