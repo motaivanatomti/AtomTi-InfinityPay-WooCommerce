@@ -861,10 +861,35 @@ abstract class WC_Gateway_InfinitePay extends WC_Payment_Gateway {
 		if ( is_string( $path ) && '' !== $path ) {
 			$parts = array_values( array_filter( explode( '/', $path ), 'strlen' ) );
 			if ( ! empty( $parts ) ) {
-				return self::sanitize_slug( (string) end( $parts ) );
+				$last   = (string) end( $parts );
+				$handle = self::normalize_handle( (string) get_option( 'woo_atomti_infinitepay_handle', '' ) );
+				// URL pública da conta é /{handle} — isso NÃO é o slug da fatura.
+				if ( '' !== $handle && 0 === strcasecmp( $last, $handle ) ) {
+					return '';
+				}
+				return self::sanitize_slug( $last );
 			}
 		}
 
+		return '';
+	}
+
+	/**
+	 * Slug da fatura já gravado no pedido, ou extraído da URL do checkout.
+	 */
+	public static function resolve_order_slug( WC_Order $order ): string {
+		$slug = self::sanitize_slug( (string) $order->get_meta( self::META_INVOICE_SLUG ) );
+		if ( '' !== $slug ) {
+			return $slug;
+		}
+		$slug = self::sanitize_slug( (string) $order->get_meta( self::META_EXPECTED_SLUG ) );
+		if ( '' !== $slug ) {
+			return $slug;
+		}
+		$checkout = (string) $order->get_meta( self::META_CHECKOUT_URL );
+		if ( '' !== $checkout ) {
+			return self::extract_slug_from_response( [], $checkout );
+		}
 		return '';
 	}
 
@@ -873,7 +898,7 @@ abstract class WC_Gateway_InfinitePay extends WC_Payment_Gateway {
 		if ( '' === $value ) {
 			return '';
 		}
-		if ( ! preg_match( '/^[A-Za-z0-9_-]{1,64}$/', $value ) ) {
+		if ( ! preg_match( '/^[A-Za-z0-9_-]{1,128}$/', $value ) ) {
 			return '';
 		}
 		return $value;
@@ -884,22 +909,21 @@ abstract class WC_Gateway_InfinitePay extends WC_Payment_Gateway {
 		if ( '' === $value ) {
 			return '';
 		}
-		if ( ! preg_match( '/^[A-Za-z0-9_-]{1,64}$/', $value ) ) {
+		if ( ! preg_match( '/^[A-Za-z0-9_-]{1,128}$/', $value ) ) {
 			return '';
 		}
 		return $value;
 	}
 
 	/**
-	 * Aceita tanto UUID canônico quanto strings compactas alfanuméricas — a
-	 * doc pública menciona UUID, mas queremos ser tolerantes a variações.
+	 * Aceita UUID canônico (com hífens) e strings compactas. InfinitePay documenta UUID.
 	 */
 	public static function sanitize_transaction_nsu( string $value ): string {
-		$value = trim( $value );
+		$value = trim( $value, " \t{}" );
 		if ( '' === $value ) {
 			return '';
 		}
-		if ( ! preg_match( '/^[A-Za-z0-9_-]{1,64}$/', $value ) ) {
+		if ( ! preg_match( '/^[A-Za-z0-9_-]{1,128}$/', $value ) ) {
 			return '';
 		}
 		return $value;

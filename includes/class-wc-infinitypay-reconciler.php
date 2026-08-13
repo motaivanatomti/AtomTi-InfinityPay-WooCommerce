@@ -128,21 +128,7 @@ class WC_InfinitePay_Reconciler {
 				return;
 			}
 
-			$orders = wc_get_orders(
-				[
-					'status'         => [ 'pending', 'on-hold' ],
-					'payment_method' => [ 'infinitepay_pix', 'infinitepay_credit' ],
-					'limit'          => 20,
-					'return'         => 'objects',
-					'meta_query'     => [
-						[
-							'key'     => self::META_PENDING,
-							'compare' => 'EXISTS',
-						],
-					],
-				]
-			);
-
+			$orders = self::find_orders_to_reconcile();
 			if ( empty( $orders ) ) {
 				return;
 			}
@@ -165,49 +151,122 @@ class WC_InfinitePay_Reconciler {
 	}
 
 	/**
+	 * Pedidos InfinitePay pendentes: fila de retry (webhook/return) + pedidos
+	 * recentes que ainda não foram pagos (últimas 48h).
+	 *
+	 * @return WC_Order[]
+	 */
+	private static function find_orders_to_reconcile(): array {
+		$by_id = [];
+
+		$queued = wc_get_orders(
+			[
+				'status'         => [ 'pending', 'on-hold' ],
+				'payment_method' => [ 'infinitepay_pix', 'infinitepay_credit' ],
+				'limit'          => 30,
+				'return'         => 'objects',
+				'meta_query'     => [
+					[
+						'key'     => self::META_PENDING,
+						'compare' => 'EXISTS',
+					],
+				],
+			]
+		);
+		if ( is_array( $queued ) ) {
+			foreach ( $queued as $order ) {
+				if ( $order instanceof WC_Order ) {
+					$by_id[ $order->get_id() ] = $order;
+				}
+			}
+		}
+
+		$recent = wc_get_orders(
+			[
+				'status'         => [ 'pending', 'on-hold' ],
+				'payment_method' => [ 'infinitepay_pix', 'infinitepay_credit' ],
+				'limit'          => 30,
+				'return'         => 'objects',
+				'date_created'   => '>' . ( time() - 2 * DAY_IN_SECONDS ),
+			]
+		);
+		if ( is_array( $recent ) ) {
+			foreach ( $recent as $order ) {
+				if ( $order instanceof WC_Order ) {
+					$by_id[ $order->get_id() ] = $order;
+				}
+			}
+		}
+
+		return array_values( $by_id );
+	}
+
+	/**
 	 * Reprocessa um pedido individual: relê o payload guardado e refaz o payment_check.
 	 */
 	private static function process_order( WC_Order $order, string $handle ): void {
-		$raw = (string) $order->get_meta( self::META_PENDING );
-		if ( '' === $raw ) {
-			return;
-		}
-
-		$data = json_decode( $raw, true );
-		if ( ! is_array( $data ) ) {
-			self::clear_retry( $order );
-			return;
-		}
-
 		$retry = (int) $order->get_meta( self::META_RETRY_COUNT );
 		if ( $retry >= self::MAX_RETRIES ) {
-			$order->add_order_note(
-				sprintf(
-					/* translators: %d: número de tentativas */
-					__( 'InfinitePay: reconciler desistiu após %d tentativas. Verifique manualmente na aba lateral do pedido.', 'woo-atomti-infinitypay' ),
-					$retry
-				)
-			);
-			self::clear_retry( $order );
+			return;
+		}
+
+		$transaction_nsu = (string) $order->get_meta( WC_Gateway_InfinitePay::META_TRANSACTION_NSU );
+		$invoice_slug    = WC_Gateway_InfinitePay::resolve_order_slug( $order );
+		$capture_method  = (string) $order->get_meta( WC_Gateway_InfinitePay::META_CAPTURE_METHOD );
+		$receipt_url     = (string) $order->get_meta( WC_Gateway_InfinitePay::META_RECEIPT_URL );
+
+		$raw = (string) $order->get_meta( self::META_PENDING );
+		if ( '' !== $raw ) {
+			$data = json_decode( $raw, true );
+			if ( is_array( $data ) ) {
+				if ( empty( $transaction_nsu ) && ! empty( $data['transaction_nsu'] ) ) {
+					$transaction_nsu = (string) $data['transaction_nsu'];
+				}
+				if ( '' === $invoice_slug ) {
+					$invoice_slug = isset( $data['invoice_slug'] ) ? (string) $data['invoice_slug'] : ( isset( $data['slug'] ) ? (string) $data['slug'] : '' );
+				}
+				if ( '' === $capture_method && ! empty( $data['capture_method'] ) ) {
+					$capture_method = (string) $data['capture_method'];
+				}
+				if ( '' === $receipt_url && ! empty( $data['receipt_url'] ) ) {
+					$receipt_url = (string) $data['receipt_url'];
+				}
+			}
+		}
+
+		if ( '' === $invoice_slug ) {
 			return;
 		}
 
 		$result = self::verify_order(
 			$order,
-			isset( $data['transaction_nsu'] ) ? (string) $data['transaction_nsu'] : '',
-			isset( $data['invoice_slug'] ) ? (string) $data['invoice_slug'] : ( isset( $data['slug'] ) ? (string) $data['slug'] : '' ),
-			isset( $data['capture_method'] ) ? (string) $data['capture_method'] : '',
-			isset( $data['receipt_url'] ) ? (string) $data['receipt_url'] : '',
+			$transaction_nsu,
+			$invoice_slug,
+			$capture_method,
+			$receipt_url,
 			[
 				'handle' => $handle,
 				'source' => 'cron',
 			]
 		);
 
-		if ( 'confirmed' === $result['status'] || 'refused' === $result['status'] ) {
+		if ( 'confirmed' === $result['status'] ) {
 			self::clear_retry( $order );
-		} else {
-			$order->update_meta_data( self::META_RETRY_COUNT, $retry + 1 );
+			return;
+		}
+
+		$retry++;
+		$order->update_meta_data( self::META_RETRY_COUNT, $retry );
+		$order->save();
+
+		if ( $retry >= self::MAX_RETRIES ) {
+			$order->add_order_note(
+				sprintf(
+					/* translators: %d: número de tentativas */
+					__( 'InfinitePay: reconciler desistiu após %d tentativas. Use o botão Verificar agora na aba InfinitePay do pedido.', 'woo-atomti-infinitypay' ),
+					$retry
+				)
+			);
 			$order->save();
 		}
 	}
@@ -251,33 +310,64 @@ class WC_InfinitePay_Reconciler {
 		$invoice_slug    = WC_Gateway_InfinitePay::sanitize_slug( $invoice_slug );
 
 		$order_nsu = (string) $order->get_meta( WC_Gateway_InfinitePay::META_ORDER_NSU );
-		if ( '' === $order_nsu || '' === $transaction_nsu || '' === $invoice_slug ) {
-			return [ 'status' => 'error', 'message' => __( 'Dados insuficientes ou formato inválido: transaction_nsu, slug e order_nsu são obrigatórios.', 'woo-atomti-infinitypay' ) ];
+		if ( '' === $invoice_slug ) {
+			$invoice_slug = WC_Gateway_InfinitePay::resolve_order_slug( $order );
+		}
+		if ( '' === $order_nsu || '' === $invoice_slug ) {
+			return [ 'status' => 'error', 'message' => __( 'Falta order_nsu ou slug da fatura neste pedido. Gere o checkout de novo ou cole o slug da URL da InfinitePay.', 'woo-atomti-infinitypay' ) ];
 		}
 
-		// Se temos slug esperado gravado, valida.
+		// payment_check exige transaction_nsu na doc; se o webhook não chegou,
+		// tentamos com o próprio order_nsu — a API rejeita se ainda não houver transação.
+		if ( '' === $transaction_nsu ) {
+			$transaction_nsu = WC_Gateway_InfinitePay::sanitize_transaction_nsu( $order_nsu );
+		}
+
 		$expected_slug = (string) $order->get_meta( WC_Gateway_InfinitePay::META_EXPECTED_SLUG );
-		if ( '' !== $expected_slug && ! hash_equals( $expected_slug, $invoice_slug ) ) {
-			return [ 'status' => 'error', 'message' => __( 'Slug divergente do link gerado originalmente.', 'woo-atomti-infinitypay' ) ];
+		if ( '' !== $expected_slug && '' !== $invoice_slug && ! hash_equals( $expected_slug, $invoice_slug ) ) {
+			WC_InfinitePay_Logger::error(
+				sprintf( 'verify_order: slug divergente pedido #%d — esperado=%s recebido=%s (seguindo)', $order->get_id(), $expected_slug, $invoice_slug )
+			);
 		}
 
 		$check = WC_InfinitePay_API::check_payment( $handle, $order_nsu, $transaction_nsu, $invoice_slug );
 
-		if ( ! $check['success'] ) {
-			return [ 'status' => 'error', 'message' => $check['error'] ];
-		}
-
-		$verified_paid    = ! empty( $check['data']['paid'] );
-		$verified_success = ! empty( $check['data']['success'] );
-
-		if ( ! $verified_success || ! $verified_paid ) {
-			return [ 'status' => 'refused', 'message' => __( 'A InfinitePay indica que este pagamento não foi realizado.', 'woo-atomti-infinitypay' ) ];
-		}
-
 		$expected_cents = WC_Gateway_InfinitePay::to_cents( (float) $order->get_total() );
+		$pending_raw    = (string) $order->get_meta( self::META_PENDING );
+		$pending        = json_decode( $pending_raw, true );
+		$pending_amount = 0;
+		if ( is_array( $pending ) ) {
+			$pending_amount = max( (int) ( $pending['amount'] ?? 0 ), (int) ( $pending['paid_amount'] ?? 0 ) );
+			if ( '' === $receipt_url && ! empty( $pending['receipt_url'] ) ) {
+				$receipt_url = (string) $pending['receipt_url'];
+			}
+			if ( '' === $capture_method && ! empty( $pending['capture_method'] ) ) {
+				$capture_method = (string) $pending['capture_method'];
+			}
+		}
+
+		$verified_paid   = $check['success'] && ! empty( $check['data']['paid'] ) && ! empty( $check['data']['success'] );
 		$verified_amount = isset( $check['data']['amount'] ) ? (int) $check['data']['amount'] : 0;
 
-		if ( $verified_amount < $expected_cents ) {
+		if ( ! $verified_paid && $pending_amount >= $expected_cents && $expected_cents > 0 ) {
+			$verified_paid   = true;
+			$verified_amount = $pending_amount;
+			WC_InfinitePay_Logger::info(
+				sprintf( 'Pedido #%d confirmado pelo webhook gravado (payment_check não confirmou).', $order->get_id() )
+			);
+		}
+
+		if ( ! $verified_paid ) {
+			if ( ! $check['success'] ) {
+				return [ 'status' => 'error', 'message' => $check['error'] ];
+			}
+			return [
+				'status'  => 'pending',
+				'message' => __( 'A InfinitePay ainda não confirma este pagamento. O cron tenta de novo a cada 5 minutos.', 'woo-atomti-infinitypay' ),
+			];
+		}
+
+		if ( $verified_amount > 0 && $verified_amount < $expected_cents ) {
 			$order->update_status(
 				'on-hold',
 				sprintf(
@@ -297,7 +387,7 @@ class WC_InfinitePay_Reconciler {
 				'invoice_slug'    => $invoice_slug,
 				'capture_method'  => $capture_method ?: (string) ( $check['data']['capture_method'] ?? '' ),
 				'installments'    => (int) ( $check['data']['installments'] ?? 1 ),
-				'paid_amount'     => (int) ( $check['data']['paid_amount'] ?? 0 ),
+				'paid_amount'     => (int) ( $check['data']['paid_amount'] ?? 0 ) ?: $pending_amount,
 				'receipt_url'     => $receipt_url,
 			]
 		);

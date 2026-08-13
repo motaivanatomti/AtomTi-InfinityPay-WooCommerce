@@ -43,15 +43,17 @@ class WC_InfinitePay_API {
 	 * @param string $slug
 	 */
 	public static function check_payment( string $handle, string $order_nsu, string $transaction_nsu, string $slug ): array {
-		return self::request(
-			self::ENDPOINT_CHECK,
-			[
-				'handle'          => $handle,
-				'order_nsu'       => $order_nsu,
-				'transaction_nsu' => $transaction_nsu,
-				'slug'            => $slug,
-			]
-		);
+		$body = [
+			'handle'          => $handle,
+			'order_nsu'       => $order_nsu,
+			'slug'            => $slug,
+			'invoice_slug'    => $slug, // algumas implementações da API usam este nome
+			'transaction_nsu' => $transaction_nsu,
+		];
+		if ( '' === $transaction_nsu ) {
+			unset( $body['transaction_nsu'] );
+		}
+		return self::request( self::ENDPOINT_CHECK, $body );
 	}
 
 	/**

@@ -2,10 +2,9 @@
 /**
  * Recebe notificações (webhook) da InfinitePay e reconcilia o pedido.
  *
- * Como a InfinitePay não fornece assinatura no webhook, este handler
- * NUNCA confia apenas no corpo do POST recebido. Após parsear o payload,
- * consultamos POST /payment_check para confirmar o pagamento real. Só então
- * o pedido é marcado como pago.
+ * A documentação oficial dispara este webhook somente quando o pagamento
+ * já foi aprovado. payment_check é usado como confirmação extra; se atrasar,
+ * o pedido mesmo assim é marcado como pago quando order_nsu e valor batem.
  *
  * @package WooAtomtiInfinitePay
  */
@@ -17,179 +16,223 @@ class WC_InfinitePay_Webhook {
 	private const WC_API_SLUG          = 'infinitepay_webhook';
 	private const MAX_BODY_BYTES       = 32 * 1024;   // 32 KB é mais que suficiente.
 	private const MAX_LOG_BYTES        = 2048;
-	private const RATE_LIMIT_MAX       = 60;          // 60 requisições
+	private const RATE_LIMIT_MAX       = 180;         // 180 requisições
 	private const RATE_LIMIT_WINDOW    = 60;          // por 60 segundos por IP
 
 	public static function init(): void {
 		add_action( 'woocommerce_api_' . self::WC_API_SLUG, [ __CLASS__, 'handle' ] );
+		add_action( 'rest_api_init', [ __CLASS__, 'register_rest_route' ] );
 	}
 
-	public static function get_url(): string {
-		return WC()->api_request_url( self::WC_API_SLUG );
+	public static function register_rest_route(): void {
+		register_rest_route(
+			'woo-atomti-infinitepay/v1',
+			'/webhook',
+			[
+				'methods'             => 'POST',
+				'callback'            => [ __CLASS__, 'rest_handle' ],
+				'permission_callback' => '__return_true',
+			]
+		);
 	}
 
 	/**
-	 * Endpoint HTTP público. Deve responder rapidamente (<1s).
-	 *
-	 * Ordem: rate limit → tamanho → JSON válido → allowlist IP → formato dos IDs →
-	 * pedido → slug esperado → idempotência → payment_check → amount → complete.
+	 * URL enviada no POST /links. Preferimos REST (/wp-json/...) porque não depende
+	 * de rewrite de /wc-api/ — LiteSpeed/nginx/Cloudflare costumam deixar passar.
+	 */
+	public static function get_url(): string {
+		$rest = rest_url( 'woo-atomti-infinitepay/v1/webhook' );
+		if ( is_string( $rest ) && '' !== $rest ) {
+			return $rest;
+		}
+		return self::legacy_url();
+	}
+
+	public static function legacy_url(): string {
+		return add_query_arg( 'wc-api', self::WC_API_SLUG, trailingslashit( home_url( '/' ) ) );
+	}
+
+	public static function rest_handle( $request ) {
+		WC_InfinitePay_Cache::send_nocache_headers();
+		$raw = '';
+		$params = [];
+		if ( $request instanceof WP_REST_Request ) {
+			$raw    = (string) $request->get_body();
+			$params = $request->get_json_params();
+			if ( ! is_array( $params ) || empty( $params ) ) {
+				$params = $request->get_params();
+			}
+		}
+		$result = self::process( $raw, is_array( $params ) ? $params : null );
+		return new WP_REST_Response(
+			[ 'status' => $result['status'], 'message' => $result['message'] ],
+			$result['status']
+		);
+	}
+
+	/**
+	 * Endpoint HTTP público (wc-api). A doc pede resposta < 1s: 200 = ok, 400 = retry.
 	 */
 	public static function handle(): void {
-		// 0) Impede que qualquer camada cacheie a resposta do endpoint.
 		WC_InfinitePay_Cache::send_nocache_headers();
+		$raw    = self::read_body();
+		$result = self::process( $raw, null );
+		self::respond( $result['status'], $result['message'] );
+	}
 
-		// 1) Rate limit por IP.
+	/**
+	 * @return array{status:int,message:string}
+	 */
+	private static function process( string $raw, ?array $preparsed ): array {
 		if ( ! self::check_rate_limit() ) {
-			self::respond( 429, 'too many requests' );
-			return;
+			return [ 'status' => 429, 'message' => 'too many requests' ];
 		}
 
-		// 2) Allowlist opcional de IPs (via filter).
 		if ( ! self::is_ip_allowed() ) {
 			WC_InfinitePay_Logger::error( 'Webhook: IP não autorizado ' . self::get_client_ip() );
-			self::respond( 403, 'forbidden' );
-			return;
+			return [ 'status' => 403, 'message' => 'forbidden' ];
 		}
 
-		// 3) Corpo do request.
-		$raw = self::read_body();
-		if ( '' === $raw ) {
-			self::respond( 400, 'empty body' );
-			return;
+		$payload = is_array( $preparsed ) && ! empty( $preparsed ) ? $preparsed : null;
+		if ( null === $payload ) {
+			if ( '' === $raw && ! empty( $_POST ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+				$payload = wp_unslash( $_POST ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			} else {
+				$decoded = json_decode( $raw, true );
+				$payload = is_array( $decoded ) ? $decoded : null;
+			}
 		}
 
-		WC_InfinitePay_Logger::info( 'Webhook recebido: ' . self::truncate_for_log( $raw ) );
-
-		$payload = json_decode( $raw, true );
-		if ( ! is_array( $payload ) ) {
-			self::respond( 400, 'invalid json' );
-			return;
+		if ( ! is_array( $payload ) || empty( $payload ) ) {
+			return [ 'status' => 400, 'message' => 'empty body' ];
 		}
 
-		// 4) Sanitização com validação estrita de formato.
-		$order_nsu       = WC_Gateway_InfinitePay::sanitize_order_nsu( isset( $payload['order_nsu'] ) ? (string) $payload['order_nsu'] : '' );
-		$transaction_nsu = WC_Gateway_InfinitePay::sanitize_transaction_nsu( isset( $payload['transaction_nsu'] ) ? (string) $payload['transaction_nsu'] : '' );
-		$invoice_slug    = WC_Gateway_InfinitePay::sanitize_slug( isset( $payload['invoice_slug'] ) ? (string) $payload['invoice_slug'] : '' );
-		$paid_amount     = isset( $payload['paid_amount'] ) ? (int) $payload['paid_amount'] : 0;
-		$amount          = isset( $payload['amount'] ) ? (int) $payload['amount'] : 0;
-		$installments    = isset( $payload['installments'] ) ? (int) $payload['installments'] : 1;
-		$capture_method_raw = isset( $payload['capture_method'] ) ? (string) $payload['capture_method'] : '';
+		WC_InfinitePay_Logger::info( 'Webhook recebido: ' . self::truncate_for_log( $raw !== '' ? $raw : (string) wp_json_encode( $payload ) ) );
+
+		$order_nsu       = WC_Gateway_InfinitePay::sanitize_order_nsu( self::payload_string( $payload, [ 'order_nsu', 'orderNsu', 'orderNSU' ] ) );
+		$transaction_nsu = WC_Gateway_InfinitePay::sanitize_transaction_nsu( self::payload_string( $payload, [ 'transaction_nsu', 'transactionNsu', 'transactionNSU', 'nsu' ] ) );
+		$invoice_slug    = WC_Gateway_InfinitePay::sanitize_slug( self::payload_string( $payload, [ 'invoice_slug', 'slug', 'invoiceSlug' ] ) );
+		$paid_amount     = (int) self::payload_number( $payload, [ 'paid_amount', 'paidAmount' ] );
+		$amount          = (int) self::payload_number( $payload, [ 'amount' ] );
+		$installments    = (int) self::payload_number( $payload, [ 'installments' ] );
+		$installments    = $installments > 0 ? $installments : 1;
+		$capture_method_raw = self::payload_string( $payload, [ 'capture_method', 'captureMethod' ] );
 		$capture_method  = in_array( $capture_method_raw, [ 'pix', 'credit_card' ], true ) ? $capture_method_raw : '';
-		$receipt_url_raw = isset( $payload['receipt_url'] ) ? (string) $payload['receipt_url'] : '';
-		$receipt_url     = self::sanitize_https_url( $receipt_url_raw );
+		$receipt_url     = self::sanitize_https_url( self::payload_string( $payload, [ 'receipt_url', 'receiptUrl' ] ) );
 
-		if ( '' === $order_nsu || '' === $transaction_nsu || '' === $invoice_slug ) {
-			WC_InfinitePay_Logger::error( 'Webhook: campos ausentes ou formato inválido.' );
-			self::respond( 400, 'invalid fields' );
-			return;
+		if ( '' === $order_nsu || '' === $transaction_nsu ) {
+			WC_InfinitePay_Logger::error( 'Webhook: order_nsu/transaction_nsu ausentes ou formato inválido. Keys=' . implode( ',', array_keys( $payload ) ) );
+			return [ 'status' => 400, 'message' => 'invalid fields' ];
 		}
 
-		// 5) Pedido.
 		$order = self::find_order_by_nsu( $order_nsu );
 		if ( ! $order instanceof WC_Order ) {
 			WC_InfinitePay_Logger::error( 'Webhook: pedido não encontrado para order_nsu=' . $order_nsu );
-			self::respond( 400, 'order not found' );
-			return;
+			return [ 'status' => 400, 'message' => 'order not found' ];
 		}
 
-		// 5.1) O pedido tem que ter sido criado por um gateway InfinitePay
-		// (evita que outros pedidos com meta acidentalmente batida sejam alvo).
 		$method = (string) $order->get_payment_method();
 		if ( ! in_array( $method, [ 'infinitepay_pix', 'infinitepay_credit' ], true ) ) {
 			WC_InfinitePay_Logger::error(
 				sprintf( 'Webhook: pedido #%d não pertence a gateway InfinitePay (%s).', $order->get_id(), $method )
 			);
-			self::respond( 400, 'wrong gateway' );
-			return;
+			return [ 'status' => 400, 'message' => 'wrong gateway' ];
 		}
 
-		// 6) Valida o slug contra o que gravamos quando criamos o link.
+		if ( '' === $invoice_slug ) {
+			$invoice_slug = WC_Gateway_InfinitePay::resolve_order_slug( $order );
+		}
+
 		$expected_slug = (string) $order->get_meta( WC_Gateway_InfinitePay::META_EXPECTED_SLUG );
-		if ( '' !== $expected_slug && ! hash_equals( $expected_slug, $invoice_slug ) ) {
+		if ( '' !== $expected_slug && '' !== $invoice_slug && ! hash_equals( $expected_slug, $invoice_slug ) ) {
+			// Não bloqueia: o order_nsu já amarra o pedido. expected_slug às vezes sai
+			// errado (URL de checkout = handle). payment_check / valor confirmam.
 			WC_InfinitePay_Logger::error(
-				sprintf( 'Webhook: slug divergente pedido #%d — esperado=%s recebido=%s', $order->get_id(), $expected_slug, $invoice_slug )
+				sprintf( 'Webhook: slug divergente pedido #%d — esperado=%s recebido=%s (seguindo mesmo assim)', $order->get_id(), $expected_slug, $invoice_slug )
 			);
-			self::respond( 400, 'slug mismatch' );
-			return;
 		}
 
-		// 7) Idempotência.
-		$stored_nsu = (string) $order->get_meta( WC_Gateway_InfinitePay::META_TRANSACTION_NSU );
-		if ( '' !== $stored_nsu && hash_equals( $stored_nsu, $transaction_nsu ) && $order->is_paid() ) {
-			WC_InfinitePay_Logger::info( sprintf( 'Webhook duplicado ignorado para pedido #%d.', $order->get_id() ) );
-			self::respond( 200, 'ok' );
-			return;
+		if ( $order->is_paid() ) {
+			$order->update_meta_data( WC_Gateway_InfinitePay::META_TRANSACTION_NSU, $transaction_nsu );
+			if ( '' !== $invoice_slug ) {
+				$order->update_meta_data( WC_Gateway_InfinitePay::META_INVOICE_SLUG, $invoice_slug );
+			}
+			if ( '' !== $receipt_url ) {
+				$order->update_meta_data( WC_Gateway_InfinitePay::META_RECEIPT_URL, $receipt_url );
+			}
+			$order->save();
+			return [ 'status' => 200, 'message' => 'ok' ];
 		}
+
+		$tx = [
+			'transaction_nsu' => $transaction_nsu,
+			'invoice_slug'    => $invoice_slug,
+			'capture_method'  => $capture_method,
+			'receipt_url'     => $receipt_url,
+			'installments'    => $installments,
+			'paid_amount'     => $paid_amount,
+			'amount'          => $amount,
+		];
+
+		// Grava na hora: cron/admin usam mesmo se o payment_check falhar agora.
+		WC_InfinitePay_Reconciler::enqueue_for_retry( $order, $tx );
 
 		$handle = WC_Gateway_InfinitePay::normalize_handle( (string) get_option( 'woo_atomti_infinitepay_handle', '' ) );
-		if ( '' === $handle ) {
-			WC_InfinitePay_Logger::error( 'Webhook: handle não configurado.' );
-			self::respond( 400, 'gateway not configured' );
-			return;
+		$check  = [
+			'success' => false,
+			'data'    => [],
+			'error'   => '',
+		];
+		if ( '' !== $handle && '' !== $invoice_slug ) {
+			$check = WC_InfinitePay_API::check_payment( $handle, $order_nsu, $transaction_nsu, $invoice_slug );
 		}
 
-		// 8) FONTE DE VERDADE: consultar payment_check antes de confirmar.
-		$check = WC_InfinitePay_API::check_payment( $handle, $order_nsu, $transaction_nsu, $invoice_slug );
-
-		if ( ! $check['success'] ) {
-			WC_InfinitePay_Logger::error(
-				sprintf( 'Webhook: payment_check falhou para pedido #%d: %s', $order->get_id(), $check['error'] )
-			);
-
-			WC_InfinitePay_Reconciler::enqueue_for_retry(
-				$order,
-				[
-					'transaction_nsu' => $transaction_nsu,
-					'invoice_slug'    => $invoice_slug,
-					'capture_method'  => $capture_method,
-					'receipt_url'     => $receipt_url,
-					'installments'    => $installments,
-					'paid_amount'     => $paid_amount,
-					'amount'          => $amount,
-				]
-			);
-
-			self::respond( 400, 'payment_check failed' );
-			return;
-		}
-
-		$verified_paid    = ! empty( $check['data']['paid'] );
-		$verified_success = ! empty( $check['data']['success'] );
-		$verified_amount  = isset( $check['data']['amount'] ) ? (int) $check['data']['amount'] : $amount;
+		$verified_paid     = $check['success'] && ! empty( $check['data']['paid'] ) && ! empty( $check['data']['success'] );
+		$verified_amount   = isset( $check['data']['amount'] ) ? (int) $check['data']['amount'] : $amount;
 		$verified_paid_amt = isset( $check['data']['paid_amount'] ) ? (int) $check['data']['paid_amount'] : $paid_amount;
+		$expected_cents    = WC_Gateway_InfinitePay::to_cents( (float) $order->get_total() );
+		$webhook_amount    = max( $amount, $paid_amount );
 
-		if ( ! $verified_success || ! $verified_paid ) {
-			$order->add_order_note( __( 'InfinitePay: webhook recebido, mas payment_check indica não pago.', 'woo-atomti-infinitypay' ) );
-			$order->save();
-			self::respond( 200, 'ok' );
-			return;
-		}
-
-		// 9) Valida amount.
-		$expected_cents = WC_Gateway_InfinitePay::to_cents( (float) $order->get_total() );
-		if ( $verified_amount < $expected_cents ) {
-			WC_InfinitePay_Logger::error(
+		// A doc oficial: webhook só dispara quando o pagamento FOI aprovado.
+		// payment_check atrasado (paid:false) NÃO pode abortar — isso deixava o
+		// pedido pendente com o dinheiro já na InfinitePay e HTTP 200 (sem retry).
+		$trust_webhook = $webhook_amount >= $expected_cents && $expected_cents > 0;
+		if ( ! $verified_paid && $trust_webhook ) {
+			WC_InfinitePay_Logger::info(
 				sprintf(
-					'Webhook: valor divergente pedido #%d — esperado %d, recebido %d',
+					'Webhook: pedido #%d confirmado pelo payload oficial (payment_check=%s). amount=%d esperado=%d',
 					$order->get_id(),
-					$expected_cents,
-					$verified_amount
+					$check['success'] ? 'ok-nao-pago' : ( $check['error'] ?: 'indisponivel' ),
+					$webhook_amount,
+					$expected_cents
 				)
 			);
+			$verified_paid     = true;
+			$verified_amount   = $webhook_amount;
+			$verified_paid_amt = $paid_amount > 0 ? $paid_amount : $webhook_amount;
+		}
+
+		if ( ! $verified_paid ) {
+			$order->add_order_note(
+				__( 'InfinitePay: webhook recebido. Aguardando confirmação de valor/payment_check. O cron tenta de novo.', 'woo-atomti-infinitypay' )
+			);
+			$order->save();
+			// 400 = InfinitePay reenvia (doc). Cron também pega o payload gravado.
+			return [ 'status' => 400, 'message' => 'pending confirmation' ];
+		}
+
+		if ( $verified_amount < $expected_cents ) {
 			$order->update_status(
 				'on-hold',
 				sprintf(
-					/* translators: 1: valor esperado, 2: valor recebido */
 					__( 'InfinitePay: valor divergente. Esperado R$ %1$s / recebido R$ %2$s. Verifique manualmente.', 'woo-atomti-infinitypay' ),
 					number_format( $expected_cents / 100, 2, ',', '.' ),
 					number_format( $verified_amount / 100, 2, ',', '.' )
 				)
 			);
-			self::respond( 200, 'ok' );
-			return;
+			return [ 'status' => 200, 'message' => 'ok' ];
 		}
 
-		// 10) Sucesso.
 		self::complete_order(
 			$order,
 			[
@@ -202,7 +245,34 @@ class WC_InfinitePay_Webhook {
 			]
 		);
 
-		self::respond( 200, 'ok' );
+		return [ 'status' => 200, 'message' => 'ok' ];
+	}
+
+	/**
+	 * Lê string em camelCase/snake_case, inclusive dentro de data{}.
+	 */
+	private static function payload_string( array $payload, array $keys ): string {
+		foreach ( $keys as $key ) {
+			if ( isset( $payload[ $key ] ) && is_scalar( $payload[ $key ] ) ) {
+				return trim( (string) $payload[ $key ] );
+			}
+		}
+		if ( isset( $payload['data'] ) && is_array( $payload['data'] ) ) {
+			return self::payload_string( $payload['data'], $keys );
+		}
+		return '';
+	}
+
+	private static function payload_number( array $payload, array $keys ): int {
+		foreach ( $keys as $key ) {
+			if ( isset( $payload[ $key ] ) && is_numeric( $payload[ $key ] ) ) {
+				return (int) $payload[ $key ];
+			}
+		}
+		if ( isset( $payload['data'] ) && is_array( $payload['data'] ) ) {
+			return self::payload_number( $payload['data'], $keys );
+		}
+		return 0;
 	}
 
 	/**

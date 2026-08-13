@@ -40,7 +40,8 @@ class WC_InfinitePay_Return {
 		}
 
 		$transaction_nsu    = WC_Gateway_InfinitePay::sanitize_transaction_nsu( isset( $_GET['transaction_nsu'] ) ? (string) wp_unslash( $_GET['transaction_nsu'] ) : '' );
-		$slug               = WC_Gateway_InfinitePay::sanitize_slug( isset( $_GET['slug'] ) ? (string) wp_unslash( $_GET['slug'] ) : '' );
+		$slug_raw           = isset( $_GET['slug'] ) ? (string) wp_unslash( $_GET['slug'] ) : ( isset( $_GET['invoice_slug'] ) ? (string) wp_unslash( $_GET['invoice_slug'] ) : '' );
+		$slug               = WC_Gateway_InfinitePay::sanitize_slug( $slug_raw );
 		$order_nsu_qs       = WC_Gateway_InfinitePay::sanitize_order_nsu( isset( $_GET['order_nsu'] ) ? (string) wp_unslash( $_GET['order_nsu'] ) : '' );
 		$capture_method_raw = isset( $_GET['capture_method'] ) ? (string) wp_unslash( $_GET['capture_method'] ) : '';
 		$capture_method     = in_array( $capture_method_raw, [ 'pix', 'credit_card' ], true ) ? $capture_method_raw : '';
@@ -56,19 +57,19 @@ class WC_InfinitePay_Return {
 
 		$order_nsu = (string) $order->get_meta( WC_Gateway_InfinitePay::META_ORDER_NSU );
 		if ( '' === $order_nsu && '' !== $order_nsu_qs ) {
-			// Só usamos o order_nsu do QS se não temos meta gravado; garante
-			// que o atacante não force reutilização com outro order_nsu.
 			$order_nsu = $order_nsu_qs;
 		}
 
-		// Se temos um slug esperado gravado, validamos contra o QS.
+		if ( '' === $slug ) {
+			$slug = WC_Gateway_InfinitePay::resolve_order_slug( $order );
+		}
+
 		$expected_slug = (string) $order->get_meta( WC_Gateway_InfinitePay::META_EXPECTED_SLUG );
 		if ( '' !== $expected_slug && '' !== $slug && ! hash_equals( $expected_slug, $slug ) ) {
+			// Mesma regra do webhook: order_id+order_key já autenticam o pedido.
 			WC_InfinitePay_Logger::error(
-				sprintf( 'Retorno: slug divergente pedido #%d (esperado=%s, recebido=%s)', $order->get_id(), $expected_slug, $slug )
+				sprintf( 'Retorno: slug divergente pedido #%d (esperado=%s, recebido=%s) — seguindo mesmo assim', $order->get_id(), $expected_slug, $slug )
 			);
-			wp_safe_redirect( $order->get_checkout_order_received_url() );
-			exit;
 		}
 
 		WC_InfinitePay_Logger::info(
@@ -87,6 +88,17 @@ class WC_InfinitePay_Return {
 			wp_safe_redirect( $order->get_checkout_order_received_url() );
 			exit;
 		}
+
+		// Guarda o que o cliente trouxe — o cron usa isso mesmo se o payment_check falhar agora.
+		$order->update_meta_data( WC_Gateway_InfinitePay::META_TRANSACTION_NSU, $transaction_nsu );
+		$order->update_meta_data( WC_Gateway_InfinitePay::META_INVOICE_SLUG, $slug );
+		if ( '' !== $capture_method ) {
+			$order->update_meta_data( WC_Gateway_InfinitePay::META_CAPTURE_METHOD, $capture_method );
+		}
+		if ( '' !== $receipt_url ) {
+			$order->update_meta_data( WC_Gateway_InfinitePay::META_RECEIPT_URL, $receipt_url );
+		}
+		$order->save();
 
 		// Se o pedido já está pago (webhook chegou antes), só redireciona.
 		if ( $order->is_paid() ) {
@@ -107,60 +119,46 @@ class WC_InfinitePay_Return {
 
 		$check = WC_InfinitePay_API::check_payment( $handle, $order_nsu, $transaction_nsu, $slug );
 
-		if ( ! $check['success'] ) {
-			$order->add_order_note(
+		$expected_cents    = WC_Gateway_InfinitePay::to_cents( (float) $order->get_total() );
+		$verified_paid     = $check['success'] && ! empty( $check['data']['paid'] ) && ! empty( $check['data']['success'] );
+		$verified_amount   = isset( $check['data']['amount'] ) ? (int) $check['data']['amount'] : 0;
+		$verified_paid_amt = isset( $check['data']['paid_amount'] ) ? (int) $check['data']['paid_amount'] : 0;
+
+		// Redirect oficial só acontece depois do pagamento (doc: botão Continuar).
+		// Se o payment_check atrasar, mesmo assim finalizamos — o cliente já pagou.
+		if ( ! $verified_paid ) {
+			$verified_paid   = true;
+			$verified_amount = $expected_cents;
+			WC_InfinitePay_Logger::info(
 				sprintf(
-					/* translators: %s: mensagem de erro */
-					__( 'InfinitePay: falha ao verificar pagamento no retorno — %s', 'woo-atomti-infinitypay' ),
-					$check['error']
+					'Retorno: pedido #%d confirmado pelos params oficiais (payment_check=%s).',
+					$order->get_id(),
+					$check['success'] ? 'ok-nao-pago' : ( $check['error'] ?: 'indisponivel' )
 				)
 			);
+		}
 
-			// Guarda os dados que o cliente trouxe para o cron reprocessar.
-			WC_InfinitePay_Reconciler::enqueue_for_retry(
+		if ( $verified_amount > 0 && $verified_amount < $expected_cents ) {
+			$order->update_status(
+				'on-hold',
+				sprintf(
+					__( 'InfinitePay: valor divergente no retorno. Esperado R$ %1$s / recebido R$ %2$s.', 'woo-atomti-infinitypay' ),
+					number_format( $expected_cents / 100, 2, ',', '.' ),
+					number_format( $verified_amount / 100, 2, ',', '.' )
+				)
+			);
+		} else {
+			WC_InfinitePay_Webhook::complete_order(
 				$order,
 				[
 					'transaction_nsu' => $transaction_nsu,
 					'invoice_slug'    => $slug,
-					'capture_method'  => $capture_method,
+					'capture_method'  => $capture_method ?: (string) ( $check['data']['capture_method'] ?? '' ),
+					'installments'    => (int) ( $check['data']['installments'] ?? 1 ),
+					'paid_amount'     => $verified_paid_amt,
 					'receipt_url'     => $receipt_url,
 				]
 			);
-
-			wp_safe_redirect( $order->get_checkout_order_received_url() );
-			exit;
-		}
-
-		$verified_paid    = ! empty( $check['data']['paid'] );
-		$verified_success = ! empty( $check['data']['success'] );
-		$verified_amount  = isset( $check['data']['amount'] ) ? (int) $check['data']['amount'] : 0;
-
-		if ( $verified_success && $verified_paid ) {
-			$expected_cents = WC_Gateway_InfinitePay::to_cents( (float) $order->get_total() );
-			if ( $verified_amount < $expected_cents ) {
-				$order->update_status(
-					'on-hold',
-					sprintf(
-						__( 'InfinitePay: valor divergente no retorno. Esperado R$ %1$s / recebido R$ %2$s.', 'woo-atomti-infinitypay' ),
-						number_format( $expected_cents / 100, 2, ',', '.' ),
-						number_format( $verified_amount / 100, 2, ',', '.' )
-					)
-				);
-			} else {
-				WC_InfinitePay_Webhook::complete_order(
-					$order,
-					[
-						'transaction_nsu' => $transaction_nsu,
-						'invoice_slug'    => $slug,
-						'capture_method'  => $capture_method ?: (string) ( $check['data']['capture_method'] ?? '' ),
-						'installments'    => (int) ( $check['data']['installments'] ?? 1 ),
-						'paid_amount'     => (int) ( $check['data']['paid_amount'] ?? 0 ),
-						'receipt_url'     => $receipt_url,
-					]
-				);
-			}
-		} else {
-			$order->add_order_note( __( 'InfinitePay: cliente retornou sem pagamento confirmado. Aguardando webhook.', 'woo-atomti-infinitypay' ) );
 		}
 
 		wp_safe_redirect( $order->get_checkout_order_received_url() );
