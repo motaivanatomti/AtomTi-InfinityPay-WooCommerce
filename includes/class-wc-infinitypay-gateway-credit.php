@@ -14,7 +14,7 @@ class WC_Gateway_InfinitePay_Credit extends WC_Gateway_InfinitePay {
 	public function __construct() {
 		$this->id                 = 'infinitepay_credit';
 		$this->method_title       = __( 'InfinitePay — Cartão de Crédito', 'woo-atomti-infinitypay' );
-		$this->method_description = __( 'Aceite pagamentos em cartão de crédito em até 12x usando o Checkout Integrado da InfinitePay. O cliente digita os dados do cartão em uma tela hospedada segura da InfinitePay — nenhum dado de cartão passa pelo seu servidor.', 'woo-atomti-infinitypay' );
+		$this->method_description = __( 'Cartão em até 12x no checkout seguro da InfinitePay. Nenhum dado de cartão passa pelo seu servidor.', 'woo-atomti-infinitypay' );
 		$this->has_fields         = false;
 		$this->supports           = [ 'products' ];
 		$this->icon               = apply_filters( 'woo_atomti_infinitepay_credit_icon', WOO_ATOMTI_INFINITEPAY_URL . 'assets/images/credit.svg' );

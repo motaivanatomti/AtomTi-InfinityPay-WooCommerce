@@ -19,9 +19,12 @@ class WC_InfinitePay_Webhook {
 	private const RATE_LIMIT_MAX       = 180;         // 180 requisições
 	private const RATE_LIMIT_WINDOW    = 60;          // por 60 segundos por IP
 
+	private const PING_TRANSIENT = 'woo_atomti_infinitepay_webhook_ping';
+
 	public static function init(): void {
 		add_action( 'woocommerce_api_' . self::WC_API_SLUG, [ __CLASS__, 'handle' ] );
 		add_action( 'rest_api_init', [ __CLASS__, 'register_rest_route' ] );
+		add_filter( 'rest_pre_dispatch', [ __CLASS__, 'rest_pre_dispatch' ], 10, 3 );
 	}
 
 	public static function register_rest_route(): void {
@@ -29,7 +32,7 @@ class WC_InfinitePay_Webhook {
 			'woo-atomti-infinitepay/v1',
 			'/webhook',
 			[
-				'methods'             => 'POST',
+				'methods'             => [ 'GET', 'POST' ],
 				'callback'            => [ __CLASS__, 'rest_handle' ],
 				'permission_callback' => '__return_true',
 			]
@@ -37,23 +40,55 @@ class WC_InfinitePay_Webhook {
 	}
 
 	/**
-	 * URL enviada no POST /links. Preferimos REST (/wp-json/...) porque não depende
-	 * de rewrite de /wc-api/ — LiteSpeed/nginx/Cloudflare costumam deixar passar.
+	 * URL enviada no POST /links.
+	 *
+	 * Path /wc-api/infinitepay_webhook (sem query). A InfinitePay/alguns
+	 * clientes HTTP descartam a query string e POSTam só no path — com
+	 * ?wc-api= o POST caía na homepage (HTTP 200 HTML) e o pedido nunca
+	 * era marcado como pago.
 	 */
 	public static function get_url(): string {
-		$rest = rest_url( 'woo-atomti-infinitepay/v1/webhook' );
-		if ( is_string( $rest ) && '' !== $rest ) {
-			return $rest;
+		if ( (string) get_option( 'permalink_structure' ) !== '' ) {
+			return self::pretty_url();
 		}
 		return self::legacy_url();
 	}
 
+	public static function pretty_url(): string {
+		$base = home_url( '/wc-api/' . self::WC_API_SLUG );
+		$home_https = 'https' === wp_parse_url( $base, PHP_URL_SCHEME );
+		if ( is_ssl() || $home_https ) {
+			$base = set_url_scheme( $base, 'https' );
+		}
+		return untrailingslashit( $base );
+	}
+
+	public static function rest_url_path(): string {
+		$url = rest_url( 'woo-atomti-infinitepay/v1/webhook' );
+		if ( ! is_string( $url ) || '' === $url ) {
+			return '';
+		}
+		$home_https = 'https' === wp_parse_url( home_url( '/' ), PHP_URL_SCHEME );
+		if ( is_ssl() || $home_https ) {
+			$url = set_url_scheme( $url, 'https' );
+		}
+		return $url;
+	}
+
 	public static function legacy_url(): string {
-		return add_query_arg( 'wc-api', self::WC_API_SLUG, trailingslashit( home_url( '/' ) ) );
+		$base = trailingslashit( home_url( '/' ) );
+		$home_https = 'https' === wp_parse_url( $base, PHP_URL_SCHEME );
+		if ( is_ssl() || $home_https ) {
+			$base = set_url_scheme( $base, 'https' );
+		}
+		return add_query_arg( 'wc-api', self::WC_API_SLUG, $base );
 	}
 
 	public static function rest_handle( $request ) {
 		WC_InfinitePay_Cache::send_nocache_headers();
+		if ( $request instanceof WP_REST_Request && 'GET' === $request->get_method() ) {
+			return new WP_REST_Response( self::health_payload(), 200 );
+		}
 		$raw = '';
 		$params = [];
 		if ( $request instanceof WP_REST_Request ) {
@@ -64,9 +99,52 @@ class WC_InfinitePay_Webhook {
 			}
 		}
 		$result = self::process( $raw, is_array( $params ) ? $params : null );
+		$ok     = $result['status'] >= 200 && $result['status'] < 300;
 		return new WP_REST_Response(
-			[ 'status' => $result['status'], 'message' => $result['message'] ],
+			[
+				'success' => $ok,
+				'message' => $ok ? null : $result['message'],
+			],
 			$result['status']
+		);
+	}
+
+	/**
+	 * Intercepta POST no REST antes do parser JSON do WP. Corpo vazio/não-JSON
+	 * gerava rest_invalid_json e a InfinitePay parava de reenviar.
+	 *
+	 * @param mixed            $result
+	 * @param WP_REST_Server   $server
+	 * @param WP_REST_Request  $request
+	 * @return mixed
+	 */
+	public static function rest_pre_dispatch( $result, $server, $request ) {
+		if ( null !== $result ) {
+			return $result;
+		}
+		if ( ! $request instanceof WP_REST_Request ) {
+			return $result;
+		}
+		if ( '/woo-atomti-infinitepay/v1/webhook' !== $request->get_route() ) {
+			return $result;
+		}
+		if ( 'POST' !== strtoupper( (string) $request->get_method() ) ) {
+			return $result;
+		}
+
+		WC_InfinitePay_Cache::send_nocache_headers();
+		$raw = (string) $request->get_body();
+		if ( '' === $raw && isset( $GLOBALS['woo_atomti_infinitepay_raw_body'] ) ) {
+			$raw = (string) $GLOBALS['woo_atomti_infinitepay_raw_body'];
+		}
+		$processed = self::process( $raw, null );
+		$ok        = $processed['status'] >= 200 && $processed['status'] < 300;
+		return new WP_REST_Response(
+			[
+				'success' => $ok,
+				'message' => $ok ? null : $processed['message'],
+			],
+			$processed['status']
 		);
 	}
 
@@ -75,9 +153,156 @@ class WC_InfinitePay_Webhook {
 	 */
 	public static function handle(): void {
 		WC_InfinitePay_Cache::send_nocache_headers();
+		$method = strtoupper( (string) ( $_SERVER['REQUEST_METHOD'] ?? 'GET' ) );
+		if ( 'GET' === $method || 'HEAD' === $method ) {
+			status_header( 200 );
+			header( 'Content-Type: application/json; charset=utf-8' );
+			echo wp_json_encode( self::health_payload() );
+			exit;
+		}
 		$raw    = self::read_body();
 		$result = self::process( $raw, null );
 		self::respond( $result['status'], $result['message'] );
+	}
+
+	/**
+	 * @return array{success:bool,active:bool,plugin:string,version:string}
+	 */
+	public static function health_payload(): array {
+		return [
+			'success' => true,
+			'active'  => true,
+			'plugin'  => 'woo-atomti-infinitypay',
+			'version' => defined( 'WOO_ATOMTI_INFINITEPAY_VERSION' ) ? WOO_ATOMTI_INFINITEPAY_VERSION : '',
+		];
+	}
+
+	public static function host_is_private(): bool {
+		$host = strtolower( (string) wp_parse_url( home_url( '/' ), PHP_URL_HOST ) );
+		if ( '' === $host ) {
+			return true;
+		}
+		if ( in_array( $host, [ 'localhost', '127.0.0.1', '::1' ], true ) ) {
+			return true;
+		}
+		if ( preg_match( '/\.(local|test|localhost)$/', $host ) ) {
+			return true;
+		}
+		if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
+			$flags = FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE;
+			return false === filter_var( $host, FILTER_VALIDATE_IP, $flags );
+		}
+		return false;
+	}
+
+	/**
+	 * Site público + endpoint respondendo {active:true}. Sem isso a InfinitePay
+	 * não consegue avisar o pagamento.
+	 *
+	 * @return array{ok:bool,message:string,url:string}
+	 */
+	public static function ping(): array {
+		$url = self::get_url();
+		if ( self::host_is_private() ) {
+			return [
+				'ok'      => false,
+				'url'     => $url,
+				'message' => __( 'Este WordPress está em localhost. A InfinitePay não alcança o webhook daqui. Suba o plugin para o site público (ex: keypc.com.br).', 'woo-atomti-infinitypay' ),
+			];
+		}
+
+		$cached = get_transient( self::PING_TRANSIENT );
+		if ( is_array( $cached ) && isset( $cached['ok'] ) ) {
+			return $cached;
+		}
+
+		$try_urls = array_values(
+			array_unique(
+				array_filter(
+					[
+						$url,
+						self::pretty_url(),
+						self::legacy_url(),
+						self::rest_url_path(),
+					]
+				)
+			)
+		);
+
+		$last = [
+			'ok'      => false,
+			'url'     => $url,
+			'message' => __( 'Webhook inacessível.', 'woo-atomti-infinitypay' ),
+		];
+
+		foreach ( $try_urls as $try ) {
+			$response = wp_remote_get(
+				$try,
+				[
+					'timeout'   => 8,
+					'sslverify' => true,
+					'headers'   => [
+						'Accept'        => 'application/json',
+						'Cache-Control' => 'no-cache',
+					],
+				]
+			);
+			if ( is_wp_error( $response ) ) {
+				$last = [
+					'ok'      => false,
+					'url'     => $try,
+					'message' => sprintf(
+						__( 'Webhook %1$s inacessível: %2$s', 'woo-atomti-infinitypay' ),
+						$try,
+						$response->get_error_message()
+					),
+				];
+				continue;
+			}
+			$code = (int) wp_remote_retrieve_response_code( $response );
+			$body = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+			$ok   = 200 === $code
+				&& is_array( $body )
+				&& ! empty( $body['success'] )
+				&& ! empty( $body['active'] );
+			if ( $ok ) {
+				$result = [
+					'ok'      => true,
+					'url'     => $try,
+					'message' => sprintf(
+						__( 'Webhook ativo: %s', 'woo-atomti-infinitypay' ),
+						$try
+					),
+				];
+				set_transient( self::PING_TRANSIENT, $result, 10 * MINUTE_IN_SECONDS );
+				return $result;
+			}
+			$last = [
+				'ok'      => false,
+				'url'     => $try,
+				'message' => sprintf(
+					__( 'Webhook %1$s respondeu HTTP %2$d (%3$s). Sem isso a InfinitePay não marca o pedido como pago. Confira permalink, LiteSpeed, All In One WP Security e se a versão 1.0.3+ está no site público.', 'woo-atomti-infinitypay' ),
+					$try,
+					$code,
+					is_array( $body ) ? (string) wp_json_encode( $body ) : substr( (string) wp_remote_retrieve_body( $response ), 0, 180 )
+				),
+			];
+		}
+
+		set_transient( self::PING_TRANSIENT, $last, 2 * MINUTE_IN_SECONDS );
+		return $last;
+	}
+
+	public static function is_ready(): bool {
+		if ( self::host_is_private() ) {
+			return true;
+		}
+		$ping = self::ping();
+		return ! empty( $ping['ok'] );
+	}
+
+	public static function clear_ping_cache(): void {
+		delete_transient( self::PING_TRANSIENT );
 	}
 
 	/**
@@ -85,7 +310,8 @@ class WC_InfinitePay_Webhook {
 	 */
 	private static function process( string $raw, ?array $preparsed ): array {
 		if ( ! self::check_rate_limit() ) {
-			return [ 'status' => 429, 'message' => 'too many requests' ];
+			// A doc só prevê 200 ou 400. 429 faria a InfinitePay parar de reenviar.
+			return [ 'status' => 400, 'message' => 'too many requests' ];
 		}
 
 		if ( ! self::is_ip_allowed() ) {
@@ -107,11 +333,16 @@ class WC_InfinitePay_Webhook {
 			return [ 'status' => 400, 'message' => 'empty body' ];
 		}
 
+		$payload = self::unwrap_payload( $payload );
+
 		WC_InfinitePay_Logger::info( 'Webhook recebido: ' . self::truncate_for_log( $raw !== '' ? $raw : (string) wp_json_encode( $payload ) ) );
 
 		$order_nsu       = WC_Gateway_InfinitePay::sanitize_order_nsu( self::payload_string( $payload, [ 'order_nsu', 'orderNsu', 'orderNSU' ] ) );
 		$transaction_nsu = WC_Gateway_InfinitePay::sanitize_transaction_nsu( self::payload_string( $payload, [ 'transaction_nsu', 'transactionNsu', 'transactionNSU', 'nsu' ] ) );
 		$invoice_slug    = WC_Gateway_InfinitePay::sanitize_slug( self::payload_string( $payload, [ 'invoice_slug', 'slug', 'invoiceSlug' ] ) );
+		if ( WC_Gateway_InfinitePay::is_lenc_token( $invoice_slug ) || WC_Gateway_InfinitePay::slug_is_handle( $invoice_slug ) ) {
+			$invoice_slug = '';
+		}
 		$paid_amount     = (int) self::payload_number( $payload, [ 'paid_amount', 'paidAmount' ] );
 		$amount          = (int) self::payload_number( $payload, [ 'amount' ] );
 		$installments    = (int) self::payload_number( $payload, [ 'installments' ] );
@@ -120,8 +351,8 @@ class WC_InfinitePay_Webhook {
 		$capture_method  = in_array( $capture_method_raw, [ 'pix', 'credit_card' ], true ) ? $capture_method_raw : '';
 		$receipt_url     = self::sanitize_https_url( self::payload_string( $payload, [ 'receipt_url', 'receiptUrl' ] ) );
 
-		if ( '' === $order_nsu || '' === $transaction_nsu ) {
-			WC_InfinitePay_Logger::error( 'Webhook: order_nsu/transaction_nsu ausentes ou formato inválido. Keys=' . implode( ',', array_keys( $payload ) ) );
+		if ( '' === $order_nsu || ( '' === $transaction_nsu && '' === $invoice_slug ) ) {
+			WC_InfinitePay_Logger::error( 'Webhook: order_nsu/transaction_nsu/slug ausentes ou formato inválido. Keys=' . implode( ',', array_keys( $payload ) ) );
 			return [ 'status' => 400, 'message' => 'invalid fields' ];
 		}
 
@@ -140,7 +371,10 @@ class WC_InfinitePay_Webhook {
 		}
 
 		if ( '' === $invoice_slug ) {
-			$invoice_slug = WC_Gateway_InfinitePay::resolve_order_slug( $order );
+			$resolved = WC_Gateway_InfinitePay::resolve_order_slug( $order );
+			if ( WC_Gateway_InfinitePay::is_invoice_slug( $resolved ) ) {
+				$invoice_slug = $resolved;
+			}
 		}
 
 		$expected_slug = (string) $order->get_meta( WC_Gateway_InfinitePay::META_EXPECTED_SLUG );
@@ -154,7 +388,7 @@ class WC_InfinitePay_Webhook {
 
 		if ( $order->is_paid() ) {
 			$order->update_meta_data( WC_Gateway_InfinitePay::META_TRANSACTION_NSU, $transaction_nsu );
-			if ( '' !== $invoice_slug ) {
+			if ( WC_Gateway_InfinitePay::is_invoice_slug( $invoice_slug ) ) {
 				$order->update_meta_data( WC_Gateway_InfinitePay::META_INVOICE_SLUG, $invoice_slug );
 			}
 			if ( '' !== $receipt_url ) {
@@ -174,60 +408,22 @@ class WC_InfinitePay_Webhook {
 			'amount'          => $amount,
 		];
 
-		// Grava na hora: cron/admin usam mesmo se o payment_check falhar agora.
+		// Grava IDs oficiais na hora (slug + transaction_nsu). O cron/admin usam depois.
 		WC_InfinitePay_Reconciler::enqueue_for_retry( $order, $tx );
 
-		$handle = WC_Gateway_InfinitePay::normalize_handle( (string) get_option( 'woo_atomti_infinitepay_handle', '' ) );
-		$check  = [
-			'success' => false,
-			'data'    => [],
-			'error'   => '',
-		];
-		if ( '' !== $handle && '' !== $invoice_slug ) {
-			$check = WC_InfinitePay_API::check_payment( $handle, $order_nsu, $transaction_nsu, $invoice_slug );
-		}
+		$expected_cents = WC_Gateway_InfinitePay::to_cents( (float) $order->get_total() );
+		$webhook_amount = max( $amount, $paid_amount );
 
-		$verified_paid     = $check['success'] && ! empty( $check['data']['paid'] ) && ! empty( $check['data']['success'] );
-		$verified_amount   = isset( $check['data']['amount'] ) ? (int) $check['data']['amount'] : $amount;
-		$verified_paid_amt = isset( $check['data']['paid_amount'] ) ? (int) $check['data']['paid_amount'] : $paid_amount;
-		$expected_cents    = WC_Gateway_InfinitePay::to_cents( (float) $order->get_total() );
-		$webhook_amount    = max( $amount, $paid_amount );
-
-		// A doc oficial: webhook só dispara quando o pagamento FOI aprovado.
-		// payment_check atrasado (paid:false) NÃO pode abortar — isso deixava o
-		// pedido pendente com o dinheiro já na InfinitePay e HTTP 200 (sem retry).
-		$trust_webhook = $webhook_amount >= $expected_cents && $expected_cents > 0;
-		if ( ! $verified_paid && $trust_webhook ) {
-			WC_InfinitePay_Logger::info(
-				sprintf(
-					'Webhook: pedido #%d confirmado pelo payload oficial (payment_check=%s). amount=%d esperado=%d',
-					$order->get_id(),
-					$check['success'] ? 'ok-nao-pago' : ( $check['error'] ?: 'indisponivel' ),
-					$webhook_amount,
-					$expected_cents
-				)
-			);
-			$verified_paid     = true;
-			$verified_amount   = $webhook_amount;
-			$verified_paid_amt = $paid_amount > 0 ? $paid_amount : $webhook_amount;
-		}
-
-		if ( ! $verified_paid ) {
-			$order->add_order_note(
-				__( 'InfinitePay: webhook recebido. Aguardando confirmação de valor/payment_check. O cron tenta de novo.', 'woo-atomti-infinitypay' )
-			);
-			$order->save();
-			// 400 = InfinitePay reenvia (doc). Cron também pega o payload gravado.
-			return [ 'status' => 400, 'message' => 'pending confirmation' ];
-		}
-
-		if ( $verified_amount < $expected_cents ) {
+		// Doc oficial (checkout-documentacao): o webhook SÓ dispara quando o
+		// pagamento já foi aprovado. Não espera payment_check (a doc pede
+		// resposta < 1s). Confirma pelo order_nsu + valor.
+		if ( $webhook_amount > 0 && $expected_cents > 0 && $webhook_amount < $expected_cents ) {
 			$order->update_status(
 				'on-hold',
 				sprintf(
 					__( 'InfinitePay: valor divergente. Esperado R$ %1$s / recebido R$ %2$s. Verifique manualmente.', 'woo-atomti-infinitypay' ),
 					number_format( $expected_cents / 100, 2, ',', '.' ),
-					number_format( $verified_amount / 100, 2, ',', '.' )
+					number_format( $webhook_amount / 100, 2, ',', '.' )
 				)
 			);
 			return [ 'status' => 200, 'message' => 'ok' ];
@@ -238,9 +434,9 @@ class WC_InfinitePay_Webhook {
 			[
 				'transaction_nsu' => $transaction_nsu,
 				'invoice_slug'    => $invoice_slug,
-				'capture_method'  => $capture_method ?: (string) ( $check['data']['capture_method'] ?? '' ),
-				'installments'    => $installments ?: (int) ( $check['data']['installments'] ?? 1 ),
-				'paid_amount'     => $verified_paid_amt,
+				'capture_method'  => $capture_method,
+				'installments'    => $installments,
+				'paid_amount'     => $paid_amount > 0 ? $paid_amount : $webhook_amount,
 				'receipt_url'     => $receipt_url,
 			]
 		);
@@ -263,6 +459,18 @@ class WC_InfinitePay_Webhook {
 		return '';
 	}
 
+	/**
+	 * InfinitePay às vezes envolve o JSON em data/payload/body.
+	 */
+	private static function unwrap_payload( array $payload ): array {
+		foreach ( [ 'data', 'payload', 'body', 'result', 'webhook' ] as $wrap ) {
+			if ( isset( $payload[ $wrap ] ) && is_array( $payload[ $wrap ] ) ) {
+				$payload = array_merge( $payload[ $wrap ], $payload );
+			}
+		}
+		return $payload;
+	}
+
 	private static function payload_number( array $payload, array $keys ): int {
 		foreach ( $keys as $key ) {
 			if ( isset( $payload[ $key ] ) && is_numeric( $payload[ $key ] ) ) {
@@ -279,9 +487,13 @@ class WC_InfinitePay_Webhook {
 	 * Lê o body limitado a MAX_BODY_BYTES para evitar consumo excessivo de memória.
 	 */
 	private static function read_body(): string {
-		$raw = file_get_contents( 'php://input', false, null, 0, self::MAX_BODY_BYTES + 1 );
-		if ( ! is_string( $raw ) ) {
-			return '';
+		$raw = '';
+		if ( isset( $GLOBALS['woo_atomti_infinitepay_raw_body'] ) && is_string( $GLOBALS['woo_atomti_infinitepay_raw_body'] ) ) {
+			$raw = $GLOBALS['woo_atomti_infinitepay_raw_body'];
+		}
+		if ( '' === $raw ) {
+			$from_input = file_get_contents( 'php://input', false, null, 0, self::MAX_BODY_BYTES + 1 );
+			$raw        = is_string( $from_input ) ? $from_input : '';
 		}
 		if ( strlen( $raw ) > self::MAX_BODY_BYTES ) {
 			WC_InfinitePay_Logger::error( 'Webhook: body excede tamanho máximo permitido.' );
@@ -390,8 +602,19 @@ class WC_InfinitePay_Webhook {
 			// estejam gravadas mas não duplica a nota nem chama payment_complete.
 			$already_paid = $order->is_paid();
 
-			$order->update_meta_data( WC_Gateway_InfinitePay::META_TRANSACTION_NSU, $tx['transaction_nsu'] );
-			$order->update_meta_data( WC_Gateway_InfinitePay::META_INVOICE_SLUG, $tx['invoice_slug'] );
+			if ( ! $already_paid && $order->has_status( [ 'cancelled', 'failed' ] ) ) {
+				$order->update_status(
+					'pending',
+					__( 'InfinitePay: pagamento confirmado. Pedido reaberto após cancelamento automático do WooCommerce.', 'woo-atomti-infinitypay' )
+				);
+			}
+
+			if ( ! empty( $tx['transaction_nsu'] ) ) {
+				$order->update_meta_data( WC_Gateway_InfinitePay::META_TRANSACTION_NSU, $tx['transaction_nsu'] );
+			}
+			if ( ! empty( $tx['invoice_slug'] ) && WC_Gateway_InfinitePay::is_invoice_slug( (string) $tx['invoice_slug'] ) ) {
+				$order->update_meta_data( WC_Gateway_InfinitePay::META_INVOICE_SLUG, $tx['invoice_slug'] );
+			}
 			if ( ! empty( $tx['capture_method'] ) ) {
 				$order->update_meta_data( WC_Gateway_InfinitePay::META_CAPTURE_METHOD, $tx['capture_method'] );
 			}
@@ -425,7 +648,7 @@ class WC_InfinitePay_Webhook {
 					$tx['receipt_url'] ?: __( '(não informado)', 'woo-atomti-infinitypay' )
 				);
 
-				$order->payment_complete( $tx['transaction_nsu'] );
+				$order->payment_complete( ! empty( $tx['transaction_nsu'] ) ? $tx['transaction_nsu'] : '' );
 				$order->add_order_note( $note );
 			}
 
@@ -468,12 +691,12 @@ class WC_InfinitePay_Webhook {
 			return $orders[0];
 		}
 
-		// Fallback pelo pattern "wc-<id>-<hash>" caso a meta_query falhe.
-		if ( preg_match( '/^wc-(\d+)-/', $order_nsu, $m ) ) {
+		// Fallback: wc-{id}-{hash hex}. Exige o hash para não casar "wc-1-test".
+		if ( preg_match( '/^wc-(\d+)-([a-f0-9]{8,})$/i', $order_nsu, $m ) ) {
 			$order = wc_get_order( (int) $m[1] );
 			if ( $order instanceof WC_Order ) {
 				$stored = (string) $order->get_meta( WC_Gateway_InfinitePay::META_ORDER_NSU );
-				if ( $stored === $order_nsu ) {
+				if ( hash_equals( $stored, $order_nsu ) ) {
 					return $order;
 				}
 			}
@@ -483,10 +706,16 @@ class WC_InfinitePay_Webhook {
 	}
 
 	private static function respond( int $status, string $message ): void {
+		$ok = $status >= 200 && $status < 300;
 		status_header( $status );
 		nocache_headers();
 		header( 'Content-Type: application/json; charset=utf-8' );
-		echo wp_json_encode( [ 'status' => $status, 'message' => $message ] );
+		echo wp_json_encode(
+			[
+				'success' => $ok,
+				'message' => $ok ? null : $message,
+			]
+		);
 		exit;
 	}
 }

@@ -4,7 +4,7 @@ Tags: woocommerce, infinitepay, pix, cartao, checkout
 Requires at least: 6.0
 Tested up to: 6.6
 Requires PHP: 7.4
-Stable tag: 1.0.0
+Stable tag: 1.0.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -73,7 +73,7 @@ Documentação oficial: [https://www.infinitepay.io/checkout-documentacao](https
 3. Cliente é redirecionado para o Checkout Integrado da InfinitePay.
 4. Após o pagamento, a InfinitePay:
    * envia um webhook para `https://sua-loja/wc-api/infinitepay_webhook`
-   * redireciona o cliente para `https://sua-loja/wc-api/infinitepay_return`
+   * redireciona o cliente para `https://sua-loja/wp-json/woo-atomti-infinitepay/v1/return/{pedido}/{chave}` com slug e transaction_nsu
 5. Em ambos os fluxos, o plugin chama `POST https://api.checkout.infinitepay.io/payment_check` para confirmar o pagamento real e só então marca o pedido como pago.
 
 == Perguntas frequentes ==
@@ -107,6 +107,28 @@ Não obrigatoriamente. Em WooCommerce 3.5+ o plugin usa o **Actions Scheduler** 
 Sim. O plugin foi construído desde o início considerando HPOS (High-Performance Order Storage): declara `custom_order_tables` como compatível, não usa nenhuma função de post-meta em pedidos, roteia URLs administrativas conforme o modo ativo e registra o metabox tanto na tela `wc-orders` (HPOS) quanto no `shop_order` (legacy).
 
 == Changelog ==
+
+= 1.0.5 =
+* Checkout com cupom/desconto não envia mais preço negativo (erro items: Array).
+* Se a InfinitePay recusar os itens, tenta de novo com um item único no valor do pedido.
+
+= 1.0.4 =
+* Teste de integração: InfinitePay exige pedido acima de R$ 1,00; o link de teste passou a R$ 2,00.
+* Check da InfiniteTag não trata mais a página pública sem lenc como "conta inexistente".
+
+= 1.0.3 =
+* Retorno do cliente lê slug/transaction_nsu mesmo se a InfinitePay colar um segundo ? na URL.
+* Webhook em /wc-api/infinitepay_webhook (path). Pedido é marcado como pago sem depender do botão Continuar.
+* Página de obrigado recarrega sozinha quando o pagamento confirma.
+
+= 1.0.2 =
+* Webhook confirma o pedido no POST oficial e responde 200. A versão antiga no ar devolvia 400 e a InfinitePay parava.
+* Se o webhook não estiver ativo no site público, o checkout InfinitePay não aparece.
+
+= 1.0.1 =
+* O lenc da URL do checkout não é o slug da fatura; payment_check exige slug curto + transaction_nsu (webhook/retorno).
+* Pedidos cancelados pelo WooCommerce (estoque) são reabertos se a InfinitePay confirmar o pagamento.
+* Botão Verificar agora também em pedidos concluídos (só consulta).
 
 = 1.0.0 =
 * Lançamento inicial: Pix, Cartão, webhook, retorno, blocks, HPOS.

@@ -1,0 +1,406 @@
+/* Atomti InfinitePay — tela de configuração do gateway */
+
+.wcip-toolbar {
+	max-width: 920px;
+	margin: 8px 0 22px;
+	padding: 18px 20px 16px;
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 12px;
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.wcip-toolbar__top {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 16px;
+}
+
+.wcip-toolbar h2 a {
+	font-size: 13px;
+	font-weight: 500;
+}
+
+.wcip-toolbar__lead {
+	margin: 0;
+	color: #50575e;
+	font-size: 13px;
+	line-height: 1.5;
+	max-width: 560px;
+}
+
+.wcip-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	flex: 0 0 auto;
+	padding: 5px 10px;
+	border-radius: 999px;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.2;
+	white-space: nowrap;
+}
+
+.wcip-pill::before {
+	content: "";
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: currentColor;
+}
+
+.wcip-pill.is-ok {
+	background: #edf7f0;
+	color: #0f5132;
+}
+
+.wcip-pill.is-warn {
+	background: #fff6db;
+	color: #664d03;
+}
+
+.wcip-toolbar__actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-top: 14px;
+}
+
+.wcip-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	height: 36px;
+	padding: 0 14px;
+	border: 0;
+	border-radius: 8px;
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1;
+	cursor: pointer;
+	text-decoration: none;
+	box-sizing: border-box;
+	box-shadow: none;
+}
+
+.wcip-btn:focus {
+	outline: 2px solid #5b2eff;
+	outline-offset: 2px;
+}
+
+.wcip-btn--primary {
+	background: #5b2eff;
+	color: #fff;
+}
+
+.wcip-btn--primary:hover {
+	background: #4a22e0;
+	color: #fff;
+}
+
+.wcip-btn--ghost {
+	background: #f3f0ff;
+	color: #3d1ab8;
+}
+
+.wcip-btn--ghost:hover {
+	background: #e8e2ff;
+	color: #3d1ab8;
+}
+
+.wcip-btn:disabled {
+	opacity: 0.6;
+	cursor: wait;
+}
+
+.wcip-handle-help {
+	margin-left: 6px;
+}
+
+body.wcip-modal-open {
+	overflow: hidden;
+}
+
+.wcip-modal {
+	position: fixed;
+	inset: 0;
+	z-index: 100100;
+	display: none;
+	align-items: center;
+	justify-content: center;
+	padding: 24px 16px;
+}
+
+.wcip-modal.is-open {
+	display: flex;
+}
+
+.wcip-modal__backdrop {
+	position: absolute;
+	inset: 0;
+	background: rgba(15, 16, 32, 0.55);
+	backdrop-filter: blur(3px);
+}
+
+.wcip-modal__panel {
+	position: relative;
+	z-index: 1;
+	width: min(640px, 100%);
+	max-height: min(86vh, 760px);
+	overflow: auto;
+	background: #fff;
+	border-radius: 16px;
+	box-shadow: 0 24px 60px rgba(20, 10, 60, 0.28);
+}
+
+.wcip-modal__head {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 20px 22px 16px;
+	background: linear-gradient(180deg, #f7f4ff 0%, #fff 100%);
+	border-bottom: 1px solid #ece8f8;
+}
+
+.wcip-modal__head h3 {
+	margin: 0 0 4px;
+	font-size: 17px;
+	line-height: 1.3;
+}
+
+.wcip-modal__head p {
+	margin: 0;
+	color: #50575e;
+	font-size: 13px;
+	line-height: 1.45;
+}
+
+.wcip-modal__close {
+	flex: 0 0 auto;
+	width: 36px;
+	height: 36px;
+	margin: -4px -6px 0 0;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: #3c434a;
+	font-size: 22px;
+	line-height: 1;
+	cursor: pointer;
+}
+
+.wcip-modal__close:hover {
+	background: #f0f0f1;
+}
+
+.wcip-modal__body {
+	padding: 8px 22px 22px;
+}
+
+.wcip-steps {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+.wcip-steps li {
+	display: flex;
+	gap: 12px;
+	padding: 12px 0;
+	border-bottom: 1px solid #f0f0f1;
+}
+
+.wcip-steps li:last-child {
+	border-bottom: 0;
+}
+
+.wcip-steps__n {
+	flex: 0 0 28px;
+	width: 28px;
+	height: 28px;
+	border-radius: 50%;
+	background: #5b2eff;
+	color: #fff;
+	font-size: 13px;
+	font-weight: 700;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	margin-top: 1px;
+}
+
+.wcip-steps__t {
+	font-size: 13px;
+	line-height: 1.5;
+	color: #1d2327;
+}
+
+.wcip-steps__t a {
+	font-weight: 600;
+}
+
+.wcip-tag-sample {
+	display: inline-block;
+	margin-top: 4px;
+	padding: 2px 8px;
+	border-radius: 6px;
+	background: #f3f0ff;
+	color: #3d1ab8;
+	font-family: Consolas, Monaco, monospace;
+	font-size: 12px;
+}
+
+.wcip-note {
+	margin: 14px 0 0;
+	padding: 12px 14px;
+	background: #f7f8f9;
+	border-left: 3px solid #5b2eff;
+	border-radius: 0 8px 8px 0;
+	font-size: 13px;
+	line-height: 1.5;
+	color: #3c434a;
+}
+
+.wcip-steps .wcip-modal__foot {
+	margin-top: 8px;
+}
+
+.wcip-note code {
+	display: block;
+	margin-top: 4px;
+	font-size: 12px;
+	word-break: break-all;
+}
+
+.wcip-modal__foot {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-top: 16px;
+}
+
+.wcip-link {
+	color: #5b2eff;
+	font-weight: 600;
+	text-decoration: none;
+}
+
+.wcip-link:hover {
+	color: #3d1ab8;
+}
+
+.wcip-diag-results {
+	margin-top: 16px;
+}
+
+.wcip-diag-results ul {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+.wcip-diag-results li {
+	display: flex;
+	gap: 12px;
+	align-items: flex-start;
+	margin: 0 0 8px;
+	padding: 10px 12px;
+	border: 1px solid #ece8f8;
+	border-radius: 10px;
+	background: #fcfbff;
+}
+
+.wcip-diag-results li .badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: 0 0 22px;
+	height: 22px;
+	border-radius: 50%;
+	font-weight: 700;
+	color: #fff;
+	font-size: 13px;
+	line-height: 1;
+}
+
+.wcip-diag-results li.ok .badge {
+	background: #0f5132;
+}
+
+.wcip-diag-results li.warn .badge {
+	background: #b58105;
+}
+
+.wcip-diag-results li.fail .badge {
+	background: #a30000;
+}
+
+.wcip-diag-results li.info .badge {
+	background: #5b2eff;
+}
+
+.wcip-diag-results li .name {
+	font-weight: 600;
+	margin-right: 6px;
+}
+
+.wcip-diag-results li .msg {
+	color: #3c434a;
+	word-break: break-word;
+	font-size: 13px;
+	line-height: 1.45;
+}
+
+.wcip-diag-summary {
+	margin: 12px 0 0;
+	font-weight: 700;
+	font-size: 14px;
+}
+
+.wcip-diag-summary.ok {
+	color: #0f5132;
+}
+
+.wcip-diag-summary.warn {
+	color: #664d03;
+}
+
+.wcip-diag-summary.fail {
+	color: #a30000;
+}
+
+.wcip-diag-spinner {
+	display: inline-block;
+	width: 14px;
+	height: 14px;
+	border: 2px solid #d4c9ff;
+	border-top-color: #5b2eff;
+	border-radius: 50%;
+	animation: wcipspin 0.8s linear infinite;
+	vertical-align: middle;
+	margin-left: 8px;
+}
+
+@keyframes wcipspin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+.wcip-diag-empty {
+	color: #50575e;
+	font-size: 13px;
+}
+
+@media (max-width: 782px) {
+	.wcip-toolbar__top {
+		flex-direction: column;
+	}
+}

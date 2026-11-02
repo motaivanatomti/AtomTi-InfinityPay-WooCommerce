@@ -17,6 +17,52 @@ class WC_InfinitePay_Admin {
 		add_action( 'add_meta_boxes', [ __CLASS__, 'register_metabox' ] );
 		add_action( 'admin_post_woo_atomti_infinitepay_verify', [ __CLASS__, 'handle_manual_verification' ] );
 		add_action( 'wp_ajax_woo_atomti_infinitepay_verify', [ __CLASS__, 'ajax_manual_verification' ] );
+		add_action( 'admin_enqueue_scripts', [ __CLASS__, 'enqueue_settings_assets' ] );
+	}
+
+	/**
+	 * CSS/JS da tela WooCommerce → Pagamentos → InfinitePay.
+	 */
+	public static function enqueue_settings_assets( $hook ): void {
+		if ( 'woocommerce_page_wc-settings' !== $hook ) {
+			return;
+		}
+		$tab     = isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( (string) $_GET['tab'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$section = isset( $_GET['section'] ) ? sanitize_key( wp_unslash( (string) $_GET['section'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		if ( 'checkout' !== $tab || ! in_array( $section, [ 'infinitepay_pix', 'infinitepay_credit' ], true ) ) {
+			return;
+		}
+
+		wp_enqueue_style(
+			'woo-atomti-infinitepay-admin',
+			WOO_ATOMTI_INFINITEPAY_URL . 'assets/css/admin-settings.css',
+			[],
+			WOO_ATOMTI_INFINITEPAY_VERSION
+		);
+		wp_enqueue_script(
+			'woo-atomti-infinitepay-admin',
+			WOO_ATOMTI_INFINITEPAY_URL . 'assets/js/admin-settings.js',
+			[],
+			WOO_ATOMTI_INFINITEPAY_VERSION,
+			true
+		);
+		wp_localize_script(
+			'woo-atomti-infinitepay-admin',
+			'wooAtomtiInfinitepayAdmin',
+			[
+				'ajaxUrl' => admin_url( 'admin-ajax.php' ),
+				'action'  => WC_InfinitePay_Diagnostics::ajax_action(),
+				'nonce'   => WC_InfinitePay_Diagnostics::ajax_nonce(),
+				'i18n'    => [
+					'running' => __( 'Executando testes…', 'woo-atomti-infinitypay' ),
+					'err'     => __( 'Não foi possível executar o teste.', 'woo-atomti-infinitypay' ),
+					'ok'      => __( 'Tudo pronto — integração funcionando.', 'woo-atomti-infinitypay' ),
+					'warn'    => __( 'Integração funcional, mas com alertas.', 'woo-atomti-infinitypay' ),
+					'fail'    => __( 'Existem falhas que impedem o funcionamento.', 'woo-atomti-infinitypay' ),
+					'rerun'   => __( 'Testar de novo', 'woo-atomti-infinitypay' ),
+				],
+			]
+		);
 	}
 
 	/**
@@ -27,11 +73,6 @@ class WC_InfinitePay_Admin {
 			return;
 		}
 		$handle = WC_Gateway_InfinitePay::normalize_handle( (string) get_option( 'woo_atomti_infinitepay_handle', '' ) );
-		if ( '' !== $handle ) {
-			return;
-		}
-
-		// Só mostra se um dos dois gateways estiver habilitado.
 		$pix_settings    = get_option( 'woocommerce_infinitepay_pix_settings', [] );
 		$credit_settings = get_option( 'woocommerce_infinitepay_credit_settings', [] );
 		$pix_on          = is_array( $pix_settings ) && ( $pix_settings['enabled'] ?? 'no' ) === 'yes';
@@ -40,16 +81,29 @@ class WC_InfinitePay_Admin {
 			return;
 		}
 
-		$url  = admin_url( 'admin.php?page=wc-settings&tab=checkout&section=infinitepay_pix' );
-		$help = 'https://ajuda.infinitepay.io/pt-BR/articles/10766888-como-usar-o-checkout-integrado-da-infinitepay';
-		echo '<div class="notice notice-warning"><p><strong>Atomti InfinitePay:</strong> ';
-		printf(
-			/* translators: 1: link configurar, 2: link ajuda */
-			esc_html__( 'os gateways estão ativos mas a InfiniteTag (handle) ainda não foi informada. %1$s ou veja %2$s.', 'woo-atomti-infinitypay' ),
-			'<a href="' . esc_url( $url ) . '"><strong>' . esc_html__( 'Configurar agora', 'woo-atomti-infinitypay' ) . '</strong></a>',
-			'<a href="' . esc_url( $help ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'como encontrar sua InfiniteTag no app', 'woo-atomti-infinitypay' ) . '</a>'
-		);
-		echo '</p></div>';
+		if ( '' === $handle ) {
+			$url  = admin_url( 'admin.php?page=wc-settings&tab=checkout&section=infinitepay_pix' );
+			$help = 'https://ajuda.infinitepay.io/pt-BR/articles/10766888-como-usar-o-checkout-integrado-da-infinitepay';
+			echo '<div class="notice notice-warning"><p><strong>Atomti InfinitePay:</strong> ';
+			printf(
+				esc_html__( 'os gateways estão ativos mas a InfiniteTag (handle) ainda não foi informada. %1$s ou veja %2$s.', 'woo-atomti-infinitypay' ),
+				'<a href="' . esc_url( $url ) . '"><strong>' . esc_html__( 'Configurar agora', 'woo-atomti-infinitypay' ) . '</strong></a>',
+				'<a href="' . esc_url( $help ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'como encontrar sua InfiniteTag no app', 'woo-atomti-infinitypay' ) . '</a>'
+			);
+			echo '</p></div>';
+			return;
+		}
+
+		if ( ! WC_InfinitePay_Webhook::host_is_private() ) {
+			$ping = WC_InfinitePay_Webhook::ping();
+			if ( empty( $ping['ok'] ) ) {
+				echo '<div class="notice notice-error"><p><strong>Atomti InfinitePay:</strong> ';
+				echo esc_html( (string) ( $ping['message'] ?? __( 'Webhook inativo. Sem isso o Pix cai na InfinitePay e o pedido não é marcado como pago.', 'woo-atomti-infinitypay' ) ) );
+				echo ' <a href="' . esc_url( admin_url( 'admin.php?page=wc-settings&tab=checkout&section=infinitepay_pix' ) ) . '">';
+				echo esc_html__( 'Testar integração', 'woo-atomti-infinitypay' );
+				echo '</a></p></div>';
+			}
+		}
 	}
 
 	/**
@@ -94,6 +148,7 @@ class WC_InfinitePay_Admin {
 		$order_nsu        = (string) $order->get_meta( WC_Gateway_InfinitePay::META_ORDER_NSU );
 		$transaction_nsu  = (string) $order->get_meta( WC_Gateway_InfinitePay::META_TRANSACTION_NSU );
 		$invoice_slug     = WC_Gateway_InfinitePay::resolve_order_slug( $order );
+		$checkout_lenc    = WC_Gateway_InfinitePay::resolve_checkout_lenc( $order );
 		$capture_method   = (string) $order->get_meta( WC_Gateway_InfinitePay::META_CAPTURE_METHOD );
 		$receipt_url      = (string) $order->get_meta( WC_Gateway_InfinitePay::META_RECEIPT_URL );
 		$checkout_url     = (string) $order->get_meta( WC_Gateway_InfinitePay::META_CHECKOUT_URL );
@@ -107,6 +162,8 @@ class WC_InfinitePay_Admin {
 		echo '<p><strong>' . esc_html__( 'Status WooCommerce:', 'woo-atomti-infinitypay' ) . '</strong> ' . esc_html( (string) $status_name ) . '<br>';
 		if ( $order->is_paid() ) {
 			echo '<span style="color:#0f5132">' . esc_html__( 'Pagamento confirmado neste pedido.', 'woo-atomti-infinitypay' ) . '</span>';
+		} elseif ( $order->has_status( [ 'cancelled', 'failed' ] ) ) {
+			echo '<span style="color:#a30000">' . esc_html__( 'Pedido cancelado no WooCommerce (estoque). Se o Pix já caiu na InfinitePay, use Verificar agora: o pedido é reaberto e vai para Processando.', 'woo-atomti-infinitypay' ) . '</span>';
 		} else {
 			echo '<span style="color:#664d03">' . esc_html__( 'Ainda não pago. Pendente = aguardando InfinitePay. Processando = já pago (aguardando entrega).', 'woo-atomti-infinitypay' ) . '</span>';
 		}
@@ -116,13 +173,24 @@ class WC_InfinitePay_Admin {
 		echo $order_nsu !== '' ? '<code>' . esc_html( $order_nsu ) . '</code>' : '—';
 		echo '</p>';
 
-		if ( '' !== $transaction_nsu ) {
-			echo '<p><strong>' . esc_html__( 'Transaction NSU:', 'woo-atomti-infinitypay' ) . '</strong><br>';
-			echo '<code>' . esc_html( $transaction_nsu ) . '</code></p>';
-		}
+		echo '<p><strong>' . esc_html__( 'Transaction NSU:', 'woo-atomti-infinitypay' ) . '</strong><br>';
+		echo $transaction_nsu !== '' ? '<code>' . esc_html( $transaction_nsu ) . '</code>' : '—';
+		echo '</p>';
+
+		echo '<p><strong>' . esc_html__( 'Slug da fatura:', 'woo-atomti-infinitypay' ) . '</strong><br>';
 		if ( '' !== $invoice_slug ) {
-			echo '<p><strong>' . esc_html__( 'Slug da fatura:', 'woo-atomti-infinitypay' ) . '</strong><br>';
-			echo '<code>' . esc_html( $invoice_slug ) . '</code></p>';
+			echo '<code>' . esc_html( $invoice_slug ) . '</code>';
+		} else {
+			echo '—<br><span class="description">' . esc_html__( 'Código curto (ex: abc123). Chega no webhook ou no Continuar do checkout. Não é o lenc da URL.', 'woo-atomti-infinitypay' ) . '</span>';
+		}
+		echo '</p>';
+		if ( '' !== $checkout_lenc ) {
+			echo '<p class="description">' . esc_html__( 'Token do checkout (lenc): só abre a página de pagamento, a InfinitePay não consulta com ele.', 'woo-atomti-infinitypay' ) . '</p>';
+		}
+		if ( '' !== $checkout_url && ! $order->is_paid() ) {
+			echo '<p><a href="' . esc_url( $checkout_url ) . '" target="_blank" rel="noopener noreferrer">' .
+				esc_html__( 'Abrir checkout hospedado', 'woo-atomti-infinitypay' ) . ' &rarr;</a><br>';
+			echo '<code style="word-break:break-all">' . esc_html( $checkout_url ) . '</code></p>';
 		}
 		if ( '' !== $capture_method ) {
 			$label = 'pix' === $capture_method
@@ -138,10 +206,6 @@ class WC_InfinitePay_Admin {
 			echo '<p><a href="' . esc_url( $receipt_url ) . '" target="_blank" rel="noopener noreferrer">' .
 				esc_html__( 'Ver comprovante', 'woo-atomti-infinitypay' ) . ' &rarr;</a></p>';
 		}
-		if ( '' !== $checkout_url && ! $order->is_paid() ) {
-			echo '<p><a href="' . esc_url( $checkout_url ) . '" target="_blank" rel="noopener noreferrer">' .
-				esc_html__( 'Abrir checkout hospedado', 'woo-atomti-infinitypay' ) . ' &rarr;</a></p>';
-		}
 		if ( '' !== $pending_retry ) {
 			echo '<p class="description">';
 			printf(
@@ -152,65 +216,75 @@ class WC_InfinitePay_Admin {
 			echo '</p>';
 		}
 
-		if ( ! $order->is_paid() ) {
-			echo '<hr>';
+		$already_paid = $order->is_paid();
+		$nonce        = wp_create_nonce( self::NONCE_ACTION );
+
+		echo '<hr>';
+		if ( $already_paid ) {
+			echo '<p><strong>' . esc_html__( 'Consultar status na InfinitePay', 'woo-atomti-infinitypay' ) . '</strong></p>';
+			echo '<p class="description">' . esc_html__( 'Só consulta. Pedido concluído não é alterado. Sem slug curto e transaction_nsu a API responde success=false mesmo com o Pix pago — comum em pedidos antigos.', 'woo-atomti-infinitypay' ) . '</p>';
+		} else {
 			echo '<p><strong>' . esc_html__( 'Verificar pagamento agora', 'woo-atomti-infinitypay' ) . '</strong></p>';
-			echo '<p class="description">' . esc_html__( 'Consulta a InfinitePay (POST /payment_check) e, se estiver pago, marca o pedido. Não use o botão Atualizar do pedido — este box envia via AJAX para não conflitar com o formulário do post.php.', 'woo-atomti-infinitypay' ) . '</p>';
-
-			$nonce = wp_create_nonce( self::NONCE_ACTION );
-			echo '<p><label>' . esc_html__( 'Transaction NSU (opcional se o slug já estiver preenchido)', 'woo-atomti-infinitypay' ) . '<br>';
-			echo '<input type="text" id="wcip-transaction-nsu" class="widefat" value="' . esc_attr( $transaction_nsu ) . '" autocomplete="off" /></label></p>';
-
-			echo '<p><label>' . esc_html__( 'Slug da fatura', 'woo-atomti-infinitypay' ) . '<br>';
-			echo '<input type="text" id="wcip-invoice-slug" class="widefat" value="' . esc_attr( $invoice_slug ) . '" autocomplete="off" /></label></p>';
-
-			echo '<p><button type="button" class="button button-primary" id="wcip-verify-btn" data-order-id="' . esc_attr( (string) $order->get_id() ) . '" data-nonce="' . esc_attr( $nonce ) . '">' .
-				esc_html__( 'Verificar agora', 'woo-atomti-infinitypay' ) . '</button></p>';
-			echo '<p id="wcip-verify-result" class="description" aria-live="polite"></p>';
-
-			$ajax_url = admin_url( 'admin-ajax.php' );
-			?>
-			<script>
-			(function(){
-				var btn = document.getElementById('wcip-verify-btn');
-				if (!btn) { return; }
-				var out = document.getElementById('wcip-verify-result');
-				btn.addEventListener('click', function(e){
-					e.preventDefault();
-					e.stopPropagation();
-					btn.disabled = true;
-					out.style.color = '';
-					out.textContent = <?php echo wp_json_encode( __( 'Consultando InfinitePay…', 'woo-atomti-infinitypay' ) ); ?>;
-					var fd = new FormData();
-					fd.append('action', 'woo_atomti_infinitepay_verify');
-					fd.append('nonce', btn.getAttribute('data-nonce') || '');
-					fd.append('order_id', btn.getAttribute('data-order-id') || '');
-					fd.append('transaction_nsu', (document.getElementById('wcip-transaction-nsu') || {}).value || '');
-					fd.append('invoice_slug', (document.getElementById('wcip-invoice-slug') || {}).value || '');
-					fetch(<?php echo wp_json_encode( $ajax_url ); ?>, { method: 'POST', body: fd, credentials: 'same-origin' })
-						.then(function(r){ return r.json(); })
-						.then(function(res){
-							var ok = !!(res && res.success);
-							var data = (res && res.data) ? res.data : {};
-							var msg = data.message || <?php echo wp_json_encode( __( 'Não foi possível verificar.', 'woo-atomti-infinitypay' ) ); ?>;
-							out.style.color = ok && data.status === 'confirmed' ? '#0f5132' : (ok ? '#664d03' : '#a30000');
-							out.textContent = msg;
-							if (ok && data.status === 'confirmed') {
-								window.setTimeout(function(){ window.location.reload(); }, 800);
-							} else {
-								btn.disabled = false;
-							}
-						})
-						.catch(function(){
-							btn.disabled = false;
-							out.style.color = '#a30000';
-							out.textContent = <?php echo wp_json_encode( __( 'Falha de rede ao verificar.', 'woo-atomti-infinitypay' ) ); ?>;
-						});
-				});
-			})();
-			</script>
-			<?php
+			echo '<p class="description">' . esc_html__( 'Consulta a InfinitePay e, se estiver pago, marca o pedido. Envia via AJAX para não conflitar com o botão Atualizar do pedido.', 'woo-atomti-infinitypay' ) . '</p>';
 		}
+
+		echo '<p><label>' . esc_html__( 'Transaction NSU', 'woo-atomti-infinitypay' ) . '<br>';
+		echo '<input type="text" id="wcip-transaction-nsu" class="widefat" value="' . esc_attr( $transaction_nsu ) . '" autocomplete="off" placeholder="UUID da transação" /></label></p>';
+
+		echo '<p><label>' . esc_html__( 'Slug da fatura (curto, não cole o lenc)', 'woo-atomti-infinitypay' ) . '<br>';
+		echo '<input type="text" id="wcip-invoice-slug" class="widefat" value="' . esc_attr( $invoice_slug ) . '" autocomplete="off" placeholder="abc123" /></label></p>';
+
+		echo '<p><button type="button" class="button button-primary" id="wcip-verify-btn" data-order-id="' . esc_attr( (string) $order->get_id() ) . '" data-nonce="' . esc_attr( $nonce ) . '">' .
+			esc_html__( 'Verificar agora', 'woo-atomti-infinitypay' ) . '</button></p>';
+		echo '<p id="wcip-verify-result" class="description" aria-live="polite" style="white-space:pre-wrap;word-break:break-word;"></p>';
+
+		$ajax_url = admin_url( 'admin-ajax.php' );
+		?>
+		<script>
+		(function(){
+			var btn = document.getElementById('wcip-verify-btn');
+			if (!btn) { return; }
+			var out = document.getElementById('wcip-verify-result');
+			btn.addEventListener('click', function(e){
+				e.preventDefault();
+				e.stopPropagation();
+				btn.disabled = true;
+				out.style.color = '';
+				out.textContent = <?php echo wp_json_encode( __( 'Consultando InfinitePay…', 'woo-atomti-infinitypay' ) ); ?>;
+				var fd = new FormData();
+				fd.append('action', 'woo_atomti_infinitepay_verify');
+				fd.append('nonce', btn.getAttribute('data-nonce') || '');
+				fd.append('order_id', btn.getAttribute('data-order-id') || '');
+				fd.append('transaction_nsu', (document.getElementById('wcip-transaction-nsu') || {}).value || '');
+				fd.append('invoice_slug', (document.getElementById('wcip-invoice-slug') || {}).value || '');
+				fetch(<?php echo wp_json_encode( $ajax_url ); ?>, { method: 'POST', body: fd, credentials: 'same-origin' })
+					.then(function(r){ return r.json(); })
+					.then(function(res){
+						var ok = !!(res && res.success);
+						var data = (res && res.data) ? res.data : {};
+						var msg = data.message || <?php echo wp_json_encode( __( 'Não foi possível verificar.', 'woo-atomti-infinitypay' ) ); ?>;
+						var inspect = data.status === 'inspected';
+						if (inspect) {
+							out.style.color = data.paid ? '#0f5132' : '#664d03';
+						} else {
+							out.style.color = ok && data.status === 'confirmed' ? '#0f5132' : (ok ? '#664d03' : '#a30000');
+						}
+						out.textContent = msg;
+						if (ok && data.status === 'confirmed' && data.reload !== false) {
+							window.setTimeout(function(){ window.location.reload(); }, 800);
+						} else {
+							btn.disabled = false;
+						}
+					})
+					.catch(function(){
+						btn.disabled = false;
+						out.style.color = '#a30000';
+						out.textContent = <?php echo wp_json_encode( __( 'Falha de rede ao verificar.', 'woo-atomti-infinitypay' ) ); ?>;
+					});
+			});
+		})();
+		</script>
+		<?php
 
 		echo '</div>';
 	}
@@ -222,10 +296,7 @@ class WC_InfinitePay_Admin {
 		check_ajax_referer( self::NONCE_ACTION, 'nonce' );
 
 		$result = self::run_manual_verification();
-		if ( 'confirmed' === $result['status'] ) {
-			wp_send_json_success( $result );
-		}
-		if ( 'pending' === $result['status'] ) {
+		if ( in_array( $result['status'], [ 'confirmed', 'pending', 'inspected' ], true ) ) {
 			wp_send_json_success( $result );
 		}
 		wp_send_json_error( $result );
@@ -278,8 +349,12 @@ class WC_InfinitePay_Admin {
 			return [ 'status' => 'error', 'message' => __( 'Pedido não é da InfinitePay.', 'woo-atomti-infinitypay' ) ];
 		}
 
-		if ( '' === $invoice_slug ) {
+		if ( '' === $invoice_slug || WC_Gateway_InfinitePay::is_lenc_token( $invoice_slug ) ) {
 			$invoice_slug = WC_Gateway_InfinitePay::resolve_order_slug( $order );
+		}
+
+		if ( $order->is_paid() ) {
+			return WC_InfinitePay_Reconciler::inspect_payment( $order, $transaction_nsu, $invoice_slug );
 		}
 
 		$result = WC_InfinitePay_Reconciler::verify_order(

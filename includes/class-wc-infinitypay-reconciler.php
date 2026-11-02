@@ -161,7 +161,7 @@ class WC_InfinitePay_Reconciler {
 
 		$queued = wc_get_orders(
 			[
-				'status'         => [ 'pending', 'on-hold' ],
+				'status'         => [ 'pending', 'on-hold', 'cancelled', 'failed' ],
 				'payment_method' => [ 'infinitepay_pix', 'infinitepay_credit' ],
 				'limit'          => 30,
 				'return'         => 'objects',
@@ -183,7 +183,7 @@ class WC_InfinitePay_Reconciler {
 
 		$recent = wc_get_orders(
 			[
-				'status'         => [ 'pending', 'on-hold' ],
+				'status'         => [ 'pending', 'on-hold', 'cancelled', 'failed' ],
 				'payment_method' => [ 'infinitepay_pix', 'infinitepay_credit' ],
 				'limit'          => 30,
 				'return'         => 'objects',
@@ -223,7 +223,10 @@ class WC_InfinitePay_Reconciler {
 					$transaction_nsu = (string) $data['transaction_nsu'];
 				}
 				if ( '' === $invoice_slug ) {
-					$invoice_slug = isset( $data['invoice_slug'] ) ? (string) $data['invoice_slug'] : ( isset( $data['slug'] ) ? (string) $data['slug'] : '' );
+					$from_pending = isset( $data['invoice_slug'] ) ? (string) $data['invoice_slug'] : ( isset( $data['slug'] ) ? (string) $data['slug'] : '' );
+					if ( WC_Gateway_InfinitePay::is_invoice_slug( $from_pending ) ) {
+						$invoice_slug = $from_pending;
+					}
 				}
 				if ( '' === $capture_method && ! empty( $data['capture_method'] ) ) {
 					$capture_method = (string) $data['capture_method'];
@@ -234,7 +237,7 @@ class WC_InfinitePay_Reconciler {
 			}
 		}
 
-		if ( '' === $invoice_slug ) {
+		if ( ! WC_Gateway_InfinitePay::is_invoice_slug( $invoice_slug ) && '' === $transaction_nsu ) {
 			return;
 		}
 
@@ -308,33 +311,57 @@ class WC_InfinitePay_Reconciler {
 		// Sanitização estrita de formato — defesa em profundidade.
 		$transaction_nsu = WC_Gateway_InfinitePay::sanitize_transaction_nsu( $transaction_nsu );
 		$invoice_slug    = WC_Gateway_InfinitePay::sanitize_slug( $invoice_slug );
-
-		$order_nsu = (string) $order->get_meta( WC_Gateway_InfinitePay::META_ORDER_NSU );
-		if ( '' === $invoice_slug ) {
+		if ( ! WC_Gateway_InfinitePay::is_invoice_slug( $invoice_slug ) ) {
 			$invoice_slug = WC_Gateway_InfinitePay::resolve_order_slug( $order );
 		}
-		if ( '' === $order_nsu || '' === $invoice_slug ) {
-			return [ 'status' => 'error', 'message' => __( 'Falta order_nsu ou slug da fatura neste pedido. Gere o checkout de novo ou cole o slug da URL da InfinitePay.', 'woo-atomti-infinitypay' ) ];
+
+		$order_nsu = (string) $order->get_meta( WC_Gateway_InfinitePay::META_ORDER_NSU );
+
+		$pending_raw = (string) $order->get_meta( self::META_PENDING );
+		$pending     = json_decode( $pending_raw, true );
+		if ( is_array( $pending ) ) {
+			if ( ! WC_Gateway_InfinitePay::is_invoice_slug( $invoice_slug ) ) {
+				$from_pending = WC_Gateway_InfinitePay::sanitize_slug(
+					(string) ( $pending['invoice_slug'] ?? $pending['slug'] ?? '' )
+				);
+				if ( WC_Gateway_InfinitePay::is_invoice_slug( $from_pending ) ) {
+					$invoice_slug = $from_pending;
+				}
+			}
+			if ( '' === $transaction_nsu && ! empty( $pending['transaction_nsu'] ) ) {
+				$transaction_nsu = WC_Gateway_InfinitePay::sanitize_transaction_nsu( (string) $pending['transaction_nsu'] );
+			}
 		}
 
-		// payment_check exige transaction_nsu na doc; se o webhook não chegou,
-		// tentamos com o próprio order_nsu — a API rejeita se ainda não houver transação.
-		if ( '' === $transaction_nsu ) {
-			$transaction_nsu = WC_Gateway_InfinitePay::sanitize_transaction_nsu( $order_nsu );
+		if ( 0 === strncmp( $transaction_nsu, 'wc-', 3 ) ) {
+			$transaction_nsu = '';
 		}
 
-		$expected_slug = (string) $order->get_meta( WC_Gateway_InfinitePay::META_EXPECTED_SLUG );
-		if ( '' !== $expected_slug && '' !== $invoice_slug && ! hash_equals( $expected_slug, $invoice_slug ) ) {
-			WC_InfinitePay_Logger::error(
-				sprintf( 'verify_order: slug divergente pedido #%d — esperado=%s recebido=%s (seguindo)', $order->get_id(), $expected_slug, $invoice_slug )
-			);
+		if ( '' === $order_nsu ) {
+			return [
+				'status'  => 'error',
+				'message' => __( 'Pedido sem Order NSU. Não é possível consultar a InfinitePay.', 'woo-atomti-infinitypay' ),
+			];
+		}
+
+		if ( ! WC_Gateway_InfinitePay::is_invoice_slug( $invoice_slug ) && '' === $transaction_nsu ) {
+			return [
+				'status'  => 'error',
+				'message' => __( 'Ainda não há slug curto da fatura nem transaction_nsu neste pedido. Eles chegam no webhook ou quando o cliente clica Continuar. O lenc da URL do checkout não serve para o payment_check. Cole os dois campos abaixo se tiver no app InfinitePay.', 'woo-atomti-infinitypay' ),
+			];
+		}
+
+		if ( WC_Gateway_InfinitePay::is_invoice_slug( $invoice_slug ) ) {
+			$stored = (string) $order->get_meta( WC_Gateway_InfinitePay::META_INVOICE_SLUG );
+			if ( '' === $stored || WC_Gateway_InfinitePay::is_lenc_token( $stored ) ) {
+				$order->update_meta_data( WC_Gateway_InfinitePay::META_INVOICE_SLUG, $invoice_slug );
+				$order->save();
+			}
 		}
 
 		$check = WC_InfinitePay_API::check_payment( $handle, $order_nsu, $transaction_nsu, $invoice_slug );
 
 		$expected_cents = WC_Gateway_InfinitePay::to_cents( (float) $order->get_total() );
-		$pending_raw    = (string) $order->get_meta( self::META_PENDING );
-		$pending        = json_decode( $pending_raw, true );
 		$pending_amount = 0;
 		if ( is_array( $pending ) ) {
 			$pending_amount = max( (int) ( $pending['amount'] ?? 0 ), (int) ( $pending['paid_amount'] ?? 0 ) );
@@ -398,5 +425,179 @@ class WC_InfinitePay_Reconciler {
 		);
 
 		return [ 'status' => 'confirmed', 'message' => __( 'Pagamento confirmado.', 'woo-atomti-infinitypay' ) ];
+	}
+
+	/**
+	 * Consulta payment_check sem alterar o pedido (pedidos já pagos/concluídos).
+	 *
+	 * @return array{status:string,message:string,reload:bool,paid:bool}
+	 */
+	public static function inspect_payment( WC_Order $order, string $transaction_nsu = '', string $invoice_slug = '' ): array {
+		$handle = WC_Gateway_InfinitePay::normalize_handle( (string) get_option( 'woo_atomti_infinitepay_handle', '' ) );
+		if ( '' === $handle ) {
+			return [
+				'status'  => 'error',
+				'message' => __( 'InfiniteTag não configurada.', 'woo-atomti-infinitypay' ),
+				'reload'  => false,
+				'paid'    => false,
+			];
+		}
+
+		$transaction_nsu = WC_Gateway_InfinitePay::sanitize_transaction_nsu( $transaction_nsu );
+		$invoice_slug    = WC_Gateway_InfinitePay::sanitize_slug( $invoice_slug );
+		$order_nsu       = (string) $order->get_meta( WC_Gateway_InfinitePay::META_ORDER_NSU );
+		$woo_paid        = $order->is_paid();
+
+		if ( ! WC_Gateway_InfinitePay::is_invoice_slug( $invoice_slug ) ) {
+			$invoice_slug = WC_Gateway_InfinitePay::resolve_order_slug( $order );
+		}
+		if ( '' === $transaction_nsu ) {
+			$transaction_nsu = WC_Gateway_InfinitePay::sanitize_transaction_nsu(
+				(string) $order->get_meta( WC_Gateway_InfinitePay::META_TRANSACTION_NSU )
+			);
+		}
+		if ( 0 === strncmp( $transaction_nsu, 'wc-', 3 ) ) {
+			$transaction_nsu = '';
+		}
+
+		$has_refs = WC_Gateway_InfinitePay::is_invoice_slug( $invoice_slug ) && '' !== $transaction_nsu;
+
+		if ( '' === $order_nsu ) {
+			return [
+				'status'  => 'error',
+				'message' => __( 'Pedido sem Order NSU.', 'woo-atomti-infinitypay' ),
+				'reload'  => false,
+				'paid'    => $woo_paid,
+			];
+		}
+
+		if ( ! $has_refs ) {
+			if ( $woo_paid ) {
+				return [
+					'status'  => 'inspected',
+					'message' => self::missing_refs_message( true ),
+					'reload'  => false,
+					'paid'    => true,
+				];
+			}
+			$check = WC_InfinitePay_API::check_payment( $handle, $order_nsu, $transaction_nsu, $invoice_slug );
+			if ( self::check_says_paid( $check ) ) {
+				return [
+					'status'  => 'inspected',
+					'message' => self::format_check_message( $check ),
+					'reload'  => false,
+					'paid'    => true,
+				];
+			}
+			return [
+				'status'  => 'error',
+				'message' => self::missing_refs_message( false ),
+				'reload'  => false,
+				'paid'    => false,
+			];
+		}
+
+		$check = WC_InfinitePay_API::check_payment( $handle, $order_nsu, $transaction_nsu, $invoice_slug );
+		$api_paid = self::check_says_paid( $check );
+
+		if ( $woo_paid && ! $api_paid ) {
+			return [
+				'status'  => 'inspected',
+				'message' => __( 'O WooCommerce já confirma este pedido como pago.', 'woo-atomti-infinitypay' )
+					. "\n" . self::format_check_message( $check ),
+				'reload'  => false,
+				'paid'    => true,
+			];
+		}
+
+		return [
+			'status'  => 'inspected',
+			'message' => self::format_check_message( $check ),
+			'reload'  => false,
+			'paid'    => $api_paid || $woo_paid,
+		];
+	}
+
+	private static function check_says_paid( array $check ): bool {
+		return ! empty( $check['success'] )
+			&& ! empty( $check['data']['paid'] )
+			&& ! empty( $check['data']['success'] );
+	}
+
+	private static function missing_refs_message( bool $woo_paid ): string {
+		$core = __( 'O payment_check da InfinitePay precisa do slug curto da fatura (ex: abc123) e do transaction_nsu. Eles só chegam no webhook ou quando o cliente clica Continuar no checkout. O lenc da URL é só o token para abrir o pagamento — mandar o lenc faz a API responder success=false mesmo com o Pix pago.', 'woo-atomti-infinitypay' );
+		if ( $woo_paid ) {
+			return __( 'O WooCommerce já confirma este pedido como pago.', 'woo-atomti-infinitypay' )
+				. "\n" . $core
+				. "\n" . __( 'Pedidos antigos sem esses IDs não dá para reconsultar. Se tiver no app InfinitePay, cole slug e transaction_nsu abaixo e clique de novo.', 'woo-atomti-infinitypay' );
+		}
+		return $core . ' ' . __( 'Cole os dois campos abaixo ou aguarde o webhook.', 'woo-atomti-infinitypay' );
+	}
+
+	/**
+	 * Texto da resposta do payment_check para o admin (sem alterar o pedido).
+	 */
+	public static function format_check_message( array $check ): string {
+		if ( empty( $check['success'] ) ) {
+			$http = isset( $check['status'] ) ? (int) $check['status'] : 0;
+			$err  = (string) ( $check['error'] ?? '' );
+			$bits = [];
+			if ( $http > 0 ) {
+				$bits[] = 'HTTP ' . $http;
+			}
+			if ( '' !== $err ) {
+				$bits[] = $err;
+			}
+			if ( ! empty( $check['data'] ) && is_array( $check['data'] ) ) {
+				$bits[] = WC_InfinitePay_Logger::format( self::summarize_check_data( $check['data'] ) );
+			}
+			return implode( "\n", $bits ) ?: __( 'A InfinitePay não respondeu.', 'woo-atomti-infinitypay' );
+		}
+
+		$data   = is_array( $check['data'] ?? null ) ? $check['data'] : [];
+		$paid   = ! empty( $data['paid'] );
+		$ok     = ! empty( $data['success'] );
+		$amount = isset( $data['paid_amount'] ) ? (int) $data['paid_amount'] : ( isset( $data['amount'] ) ? (int) $data['amount'] : 0 );
+		$lines  = [];
+
+		if ( $paid && $ok ) {
+			$lines[] = __( 'InfinitePay confirma: pago.', 'woo-atomti-infinitypay' );
+		} elseif ( $paid ) {
+			$lines[] = __( 'InfinitePay: paid=true (success ainda falso).', 'woo-atomti-infinitypay' );
+		} else {
+			$lines[] = __( 'InfinitePay não localizou esta fatura (success=false). Isso não desfaz um pedido já pago no WooCommerce.', 'woo-atomti-infinitypay' );
+		}
+
+		$lines[] = 'paid=' . ( $paid ? 'true' : 'false' ) . ' · success=' . ( $ok ? 'true' : 'false' );
+		if ( $amount > 0 ) {
+			$lines[] = 'valor=R$ ' . number_format( $amount / 100, 2, ',', '.' );
+		}
+		if ( ! empty( $data['capture_method'] ) ) {
+			$lines[] = 'método=' . (string) $data['capture_method'];
+		}
+		if ( ! empty( $data['transaction_nsu'] ) ) {
+			$lines[] = 'transaction_nsu=' . (string) $data['transaction_nsu'];
+		}
+		$lines[] = WC_InfinitePay_Logger::format( self::summarize_check_data( $data ) );
+
+		return implode( "\n", $lines );
+	}
+
+	/**
+	 * Remove tokens enormes (lenc) do dump exibido no metabox.
+	 */
+	private static function summarize_check_data( array $data ): array {
+		$out = [];
+		foreach ( $data as $key => $value ) {
+			if ( in_array( (string) $key, [ 'slug', 'invoice_slug', 'lenc' ], true ) ) {
+				continue;
+			}
+			if ( is_string( $value ) && strlen( $value ) > 180 ) {
+				$out[ $key ] = substr( $value, 0, 48 ) . '…';
+				continue;
+			}
+			$out[ $key ] = $value;
+		}
+		return $out;
 	}
 }

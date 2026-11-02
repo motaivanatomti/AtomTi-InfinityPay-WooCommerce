@@ -3,7 +3,7 @@
  * Plugin Name: Atomti InfinitePay para WooCommerce
  * Plugin URI:  https://atomti.com/
  * Description: Integração da InfinitePay (Checkout Integrado) com WooCommerce. Aceita pagamentos por Pix (taxa zero) e Cartão de Crédito (até 12x) via checkout hospedado da InfinitePay.
- * Version:     1.0.0
+ * Version:     1.0.5
  * Author:      Atomti
  * Author URI:  https://atomti.com/
  * Text Domain: woo-atomti-infinitypay
@@ -21,7 +21,7 @@
 defined( 'ABSPATH' ) || exit;
 
 if ( ! defined( 'WOO_ATOMTI_INFINITEPAY_VERSION' ) ) {
-	define( 'WOO_ATOMTI_INFINITEPAY_VERSION', '1.0.0' );
+	define( 'WOO_ATOMTI_INFINITEPAY_VERSION', '1.0.5' );
 }
 if ( ! defined( 'WOO_ATOMTI_INFINITEPAY_FILE' ) ) {
 	define( 'WOO_ATOMTI_INFINITEPAY_FILE', __FILE__ );
@@ -31,6 +31,20 @@ if ( ! defined( 'WOO_ATOMTI_INFINITEPAY_PATH' ) ) {
 }
 if ( ! defined( 'WOO_ATOMTI_INFINITEPAY_URL' ) ) {
 	define( 'WOO_ATOMTI_INFINITEPAY_URL', plugin_dir_url( __FILE__ ) );
+}
+
+/**
+ * php://input só pode ser lido uma vez. Capturamos cedo no webhook para o
+ * body não chegar vazio se outro plugin já tiver consumido o stream.
+ */
+if ( ! isset( $GLOBALS['woo_atomti_infinitepay_raw_body'] ) ) {
+	$uri = (string) ( $_SERVER['REQUEST_URI'] ?? '' );
+	$qs  = (string) ( $_SERVER['QUERY_STRING'] ?? '' );
+	$hay = $uri . '?' . $qs;
+	if ( false !== stripos( $hay, 'infinitepay_webhook' )
+		|| false !== stripos( $uri, 'woo-atomti-infinitepay/v1/webhook' ) ) {
+		$GLOBALS['woo_atomti_infinitepay_raw_body'] = (string) file_get_contents( 'php://input' );
+	}
 }
 
 /**

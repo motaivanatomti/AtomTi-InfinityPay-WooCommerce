@@ -14,7 +14,7 @@ class WC_Gateway_InfinitePay_Pix extends WC_Gateway_InfinitePay {
 	public function __construct() {
 		$this->id                 = 'infinitepay_pix';
 		$this->method_title       = __( 'InfinitePay — Pix', 'woo-atomti-infinitypay' );
-		$this->method_description = __( 'Aceite pagamentos por Pix com taxa zero usando o Checkout Integrado da InfinitePay. O cliente é redirecionado para uma tela hospedada, gera o QR Code do Pix e volta para sua loja.', 'woo-atomti-infinitypay' );
+		$this->method_description = __( 'Pix com taxa zero no checkout seguro da InfinitePay.', 'woo-atomti-infinitypay' );
 		$this->has_fields         = false;
 		$this->supports           = [ 'products' ];
 		$this->icon               = apply_filters( 'woo_atomti_infinitepay_pix_icon', WOO_ATOMTI_INFINITEPAY_URL . 'assets/images/pix.svg' );

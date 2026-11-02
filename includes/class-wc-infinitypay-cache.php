@@ -96,7 +96,8 @@ class WC_InfinitePay_Cache {
 			false !== strpos( $uri, '/wc-api/infinitepay_webhook' ) ||
 			false !== strpos( $uri, '/wc-api/infinitepay_return' ) ||
 			false !== strpos( $uri, 'wc-api=infinitepay_webhook' ) ||
-			false !== strpos( $uri, 'wc-api=infinitepay_return' )
+			false !== strpos( $uri, 'wc-api=infinitepay_return' ) ||
+			false !== strpos( $uri, '/woo-atomti-infinitepay/v1/' )
 		);
 	}
 
@@ -119,6 +120,8 @@ class WC_InfinitePay_Cache {
 		}
 		$uris[] = '/wc-api/infinitepay_webhook(/.*)?';
 		$uris[] = '/wc-api/infinitepay_return(/.*)?';
+		$uris[] = '/wp-json/woo-atomti-infinitepay/(.*)';
+		$uris[] = '/index.php\\?rest_route=/woo-atomti-infinitepay/(.*)';
 		return $uris;
 	}
 

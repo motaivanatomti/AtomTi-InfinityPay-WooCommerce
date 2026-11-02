@@ -43,17 +43,45 @@ class WC_InfinitePay_API {
 	 * @param string $slug
 	 */
 	public static function check_payment( string $handle, string $order_nsu, string $transaction_nsu, string $slug ): array {
+		if ( WC_Gateway_InfinitePay::is_lenc_token( $slug ) || WC_Gateway_InfinitePay::slug_is_handle( $slug ) ) {
+			$slug = '';
+		}
+		if ( 0 === strncmp( $transaction_nsu, 'wc-', 3 ) ) {
+			$transaction_nsu = '';
+		}
+
+		if ( '' !== $slug ) {
+			$result = self::request_payment_check( $handle, $order_nsu, $transaction_nsu, $slug );
+			if ( self::response_says_paid( $result ) ) {
+				return $result;
+			}
+			if ( '' !== $transaction_nsu ) {
+				return $result;
+			}
+		}
+
+		return self::request_payment_check( $handle, $order_nsu, $transaction_nsu, $slug );
+	}
+
+	private static function request_payment_check( string $handle, string $order_nsu, string $transaction_nsu, string $slug ): array {
 		$body = [
-			'handle'          => $handle,
-			'order_nsu'       => $order_nsu,
-			'slug'            => $slug,
-			'invoice_slug'    => $slug, // algumas implementações da API usam este nome
-			'transaction_nsu' => $transaction_nsu,
+			'handle'    => $handle,
+			'order_nsu' => $order_nsu,
 		];
-		if ( '' === $transaction_nsu ) {
-			unset( $body['transaction_nsu'] );
+		if ( '' !== $slug ) {
+			$body['slug']         = $slug;
+			$body['invoice_slug'] = $slug;
+		}
+		if ( '' !== $transaction_nsu ) {
+			$body['transaction_nsu'] = $transaction_nsu;
 		}
 		return self::request( self::ENDPOINT_CHECK, $body );
+	}
+
+	private static function response_says_paid( array $result ): bool {
+		return ! empty( $result['success'] )
+			&& ! empty( $result['data']['paid'] )
+			&& ! empty( $result['data']['success'] );
 	}
 
 	/**
@@ -128,6 +156,10 @@ class WC_InfinitePay_API {
 			$message = '' !== $message ? ( $message . ' — ' . $detail ) : $detail;
 		}
 
+		if ( false !== stripos( $message, 'Total price must be greater than 1' ) ) {
+			$message = __( 'A InfinitePay só aceita pedidos acima de R$ 1,00.', 'woo-atomti-infinitypay' );
+		}
+
 		// Loga o corpo cru quando é 4xx/5xx — respeitando o redact aplicado no debug acima.
 		WC_InfinitePay_Logger::error(
 			sprintf( 'HTTP %d %s falhou. Corpo=%s', $status, $endpoint, WC_InfinitePay_Logger::format( $data ) )
@@ -147,31 +179,46 @@ class WC_InfinitePay_API {
 
 	/**
 	 * Extrai detalhes acionáveis do corpo de erro. Cobre variações comuns:
-	 * `errors: {campo: [msgs]}`, `errors: [strs]`, `validation: [...]`, `details`.
+	 * `errors: {campo: [msgs]}`, `errors: {items:[{price:[...]}]}`, `validation`, `details`.
 	 */
 	private static function extract_error_detail( array $data ): string {
 		$parts = [];
-
 		if ( isset( $data['errors'] ) && is_array( $data['errors'] ) ) {
-			foreach ( $data['errors'] as $key => $val ) {
-				if ( is_array( $val ) ) {
-					$parts[] = ( is_string( $key ) ? $key . ': ' : '' ) . implode( ', ', array_map( 'strval', $val ) );
-				} elseif ( is_string( $val ) ) {
-					$parts[] = is_string( $key ) ? $key . ': ' . $val : $val;
-				}
-			}
+			self::flatten_errors( $data['errors'], $parts );
 		}
 		if ( isset( $data['validation'] ) && is_array( $data['validation'] ) ) {
-			foreach ( $data['validation'] as $v ) {
-				if ( is_string( $v ) ) {
-					$parts[] = $v;
-				}
-			}
+			self::flatten_errors( $data['validation'], $parts );
 		}
 		if ( isset( $data['details'] ) && is_string( $data['details'] ) ) {
 			$parts[] = $data['details'];
 		}
-		return implode( ' | ', array_slice( $parts, 0, 5 ) );
+		$parts = array_values( array_unique( array_filter( array_map( 'trim', $parts ) ) ) );
+		return implode( ' | ', array_slice( $parts, 0, 8 ) );
+	}
+
+	/**
+	 * @param mixed    $node
+	 * @param string[] $parts
+	 */
+	private static function flatten_errors( $node, array &$parts, string $prefix = '' ): void {
+		if ( is_string( $node ) || is_numeric( $node ) ) {
+			$text = trim( (string) $node );
+			if ( '' === $text || 0 === strcasecmp( $text, 'Array' ) ) {
+				return;
+			}
+			$parts[] = '' !== $prefix ? $prefix . ': ' . $text : $text;
+			return;
+		}
+		if ( ! is_array( $node ) ) {
+			return;
+		}
+		foreach ( $node as $key => $val ) {
+			$label = $prefix;
+			if ( is_string( $key ) && ! ctype_digit( $key ) ) {
+				$label = '' !== $prefix ? $prefix . '.' . $key : $key;
+			}
+			self::flatten_errors( $val, $parts, $label );
+		}
 	}
 
 	/**

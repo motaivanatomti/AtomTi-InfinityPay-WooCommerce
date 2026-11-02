@@ -280,15 +280,16 @@ class WC_InfinitePay_Diagnostics {
 	}
 
 	/**
-	 * Baixa a página pública do handle (https://checkout.infinitepay.io/<handle>)
-	 * e classifica o estado real da conta. É o único jeito confiável de detectar
-	 * "Checkout Integrado desativado no app" — a API `/links` devolve 422 genérico
-	 * ("Unable to create checkout link") sem indicar isso.
+	 * A página https://checkout.infinitepay.io/{handle} SEM o token lenc
+	 * mostra "Algo deu errado" mesmo com a conta ativa — não é mais um
+	 * checkout público, só abre com o link do POST /links.
 	 *
-	 * Estados observados:
-	 *   • "Página não encontrada"       → handle não existe (erro de digitação/case)
-	 *   • "Algo deu errado"             → handle existe, mas Checkout Integrado desativado
-	 *   • qualquer outro HTML com form → OK
+	 * O HTML da InfinitePay (Next.js) também embute a string
+	 * "Página não encontrada" no bundle. Procurar isso no body dava falso
+	 * "conta inexistente" para tags válidas (ex: knife-negocios).
+	 *
+	 * Prova da tag: o <title> vem "Link integrado: $handle".
+	 * Prova do Checkout Integrado: o POST /links abaixo.
 	 */
 	private static function check_checkout_enabled(): array {
 		$handle = WC_Gateway_InfinitePay::normalize_handle( (string) get_option( 'woo_atomti_infinitepay_handle', '' ) );
@@ -302,7 +303,14 @@ class WC_InfinitePay_Diagnostics {
 		$url      = 'https://checkout.infinitepay.io/' . rawurlencode( $handle );
 		$response = wp_remote_get(
 			$url,
-			[ 'timeout' => 8, 'redirection' => 2, 'headers' => [ 'Accept' => 'text/html' ] ]
+			[
+				'timeout'     => 8,
+				'redirection' => 2,
+				'headers'     => [
+					'Accept'     => 'text/html',
+					'User-Agent' => 'Atomti-InfinitePay-WooCommerce/' . WOO_ATOMTI_INFINITEPAY_VERSION,
+				],
+			]
 		);
 
 		if ( is_wp_error( $response ) ) {
@@ -310,44 +318,45 @@ class WC_InfinitePay_Diagnostics {
 				__( 'Checkout Integrado da conta', 'woo-atomti-infinitypay' ),
 				sprintf(
 					/* translators: %s: erro */
-					__( 'Não foi possível verificar o estado da conta: %s', 'woo-atomti-infinitypay' ),
+					__( 'Não foi possível abrir a página pública da tag: %s. O teste POST /links abaixo confirma se a InfiniteTag vale.', 'woo-atomti-infinitypay' ),
 					$response->get_error_message()
 				)
 			);
 		}
 
+		$code = (int) wp_remote_retrieve_response_code( $response );
 		$body = (string) wp_remote_retrieve_body( $response );
-
-		if ( false !== stripos( $body, 'Página não encontrada' ) ) {
-			return self::fail(
-				__( 'Checkout Integrado da conta', 'woo-atomti-infinitypay' ),
-				sprintf(
-					/* translators: 1: handle, 2: URL */
-					__( 'A InfinitePay não encontrou a conta "%1$s". Verifique se a InfiniteTag está correta (deve estar como aparece no app InfinitePay, sem o "$"). Testado em: %2$s', 'woo-atomti-infinitypay' ),
-					$handle,
-					$url
-				)
+		$seen = false !== stripos( $body, 'Link integrado' )
+			&& (
+				false !== stripos( $body, '$' . $handle )
+				|| false !== stripos( $body, $handle )
 			);
-		}
 
-		if ( false !== stripos( $body, 'Algo deu errado' ) ) {
-			return self::fail(
+		if ( $seen ) {
+			return self::ok(
 				__( 'Checkout Integrado da conta', 'woo-atomti-infinitypay' ),
 				sprintf(
 					/* translators: %s: handle */
-					__( 'Conta "%s" encontrada, MAS o Checkout Integrado ainda NÃO está ativado. Entre no app InfinitePay → menu → Configurações → Checkout → aceite os termos e ative. Enquanto isso não for feito, TODOS os pagamentos vão falhar com HTTP 422.', 'woo-atomti-infinitypay' ),
+					__( 'Conta "$%s" encontrada. O POST /links abaixo confirma se o Checkout Integrado está ativo.', 'woo-atomti-infinitypay' ),
 					$handle
 				)
 			);
 		}
 
-		return self::ok(
+		if ( 404 === $code ) {
+			return self::fail(
+				__( 'Checkout Integrado da conta', 'woo-atomti-infinitypay' ),
+				sprintf(
+					/* translators: %s: handle */
+					__( 'A InfinitePay não reconheceu a tag "%s". Confira no app (sem o $).', 'woo-atomti-infinitypay' ),
+					$handle
+				)
+			);
+		}
+
+		return self::warn(
 			__( 'Checkout Integrado da conta', 'woo-atomti-infinitypay' ),
-			sprintf(
-				/* translators: %s: URL */
-				__( 'Conta ativa e Checkout Integrado habilitado. Página pública: %s', 'woo-atomti-infinitypay' ),
-				$url
-			)
+			__( 'Não deu para ler a página pública da tag (o checkout agora só abre com o link do POST /links). Veja o teste de credencial abaixo.', 'woo-atomti-infinitypay' )
 		);
 	}
 
@@ -366,7 +375,7 @@ class WC_InfinitePay_Diagnostics {
 			'items'     => [
 				[
 					'quantity'    => 1,
-					'price'       => 10, // R$ 0,10.
+					'price'       => 200, // R$ 2,00. A API recusa total <= R$ 1,00.
 					'description' => __( 'Teste de integração Atomti (não cobrar)', 'woo-atomti-infinitypay' ),
 				],
 			],
@@ -400,59 +409,30 @@ class WC_InfinitePay_Diagnostics {
 	}
 
 	private static function check_webhook_reachable(): array {
+		WC_InfinitePay_Webhook::clear_ping_cache();
 		$url = WC_InfinitePay_Webhook::get_url();
-		if ( '' === $url ) {
+
+		if ( WC_InfinitePay_Webhook::host_is_private() ) {
 			return self::fail(
 				__( 'Endpoint de webhook', 'woo-atomti-infinitypay' ),
-				__( 'Não foi possível obter a URL do webhook.', 'woo-atomti-infinitypay' )
+				__( 'Este WordPress está em localhost. A InfinitePay não consegue POSTAR o pagamento aqui. Copie este plugin para o site público (keypc.com.br) e rode o teste lá. Sem webhook ativo o Pix cai e o pedido não é marcado como pago.', 'woo-atomti-infinitypay' )
 			);
 		}
 
-		// POST vazio deve retornar 400 "empty body" — indica que o handler está ativo.
-		$response = wp_remote_post(
-			$url,
-			[
-				'timeout'   => 8,
-				'body'      => '',
-				'sslverify' => true,
-				'headers'   => [ 'Content-Type' => 'application/json' ],
-			]
-		);
-
-		if ( is_wp_error( $response ) ) {
-			return self::warn(
-				__( 'Endpoint de webhook', 'woo-atomti-infinitypay' ),
-				sprintf(
-					/* translators: 1: URL, 2: mensagem de erro */
-					__( 'Não foi possível chamar %1$s a partir deste servidor: %2$s. Se a InfinitePay conseguir alcançá-lo externamente, ainda funciona.', 'woo-atomti-infinitypay' ),
-					$url,
-					$response->get_error_message()
-				)
-			);
-		}
-
-		$status = (int) wp_remote_retrieve_response_code( $response );
-		if ( in_array( $status, [ 400, 429 ], true ) ) {
-			// 400 = "empty body" esperado; 429 = rate limit se testou várias vezes.
+		$ping = WC_InfinitePay_Webhook::ping();
+		if ( ! empty( $ping['ok'] ) ) {
 			return self::ok(
 				__( 'Endpoint de webhook', 'woo-atomti-infinitypay' ),
-				sprintf(
-					/* translators: 1: URL, 2: HTTP status */
-					__( '%1$s respondeu HTTP %2$d — handler ativo e recebendo POSTs.', 'woo-atomti-infinitypay' ),
-					$url,
-					$status
-				)
+				(string) $ping['message']
 			);
 		}
 
-		return self::warn(
+		return self::fail(
 			__( 'Endpoint de webhook', 'woo-atomti-infinitypay' ),
-			sprintf(
-				/* translators: 1: URL, 2: HTTP status */
-				__( '%1$s respondeu HTTP %2$d. Esperado 400 (empty body). Verifique se algum plugin de segurança está bloqueando o endpoint.', 'woo-atomti-infinitypay' ),
-				$url,
-				$status
-			)
+			(string) ( $ping['message'] ?? sprintf(
+				__( 'Webhook inativo: %s', 'woo-atomti-infinitypay' ),
+				$url
+			) )
 		);
 	}
 
